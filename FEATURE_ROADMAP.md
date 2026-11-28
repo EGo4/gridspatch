@@ -13,36 +13,7 @@ Order is based on practical relevance: core planning workflow first, security/ad
 - **Remove start and end date from construction sites** — dropped from the `Project` schema (migration `remove_project_start_end_date`), the type, the create/edit form, table columns/sort keys, and JSON import/export in [SitesClient.tsx](src/app/admin/sites/SitesClient.tsx); pass-through mapping removed from [sites.ts](src/server/actions/sites.ts) and [board.ts](src/server/services/board.ts). Import stays tolerant of old exports carrying the extra fields — they're just not read. Employee `startDate`/`endDate` and `Week.startDate`/`endDate` were unrelated and untouched.
 - **Fix all npm vulnerabilities** — `npm audit` at 0 (was 28: 2 critical, 14 high by the time work started, up from the 9 originally listed). In-range bumps: next 15.5.29, better-auth 1.7.25, next-intl 4.15, vitest 4.1.12, typescript-eslint 8.72, postcss 8.5.33; one major: zod 3→4 with @t3-oss/env-nextjs 0.13 (no code changes needed — no zod-3-only APIs in use). `overrides` in package.json for three upstream exact pins with no in-range fix: next→postcss 8.4.31, @prisma/config→deepmerge-ts 7.1.5, typescript-estree→minimatch ^10. better-auth 1.7 now validates the DB schema at startup and fails every auth request on a mismatch, so `Session.impersonatedBy` (admin plugin) was added — migration `add_session_impersonated_by`. `npm run check` now ends with `npm audit --audit-level=high` (`audit:deps` script). Smoke-tested against a prod build: login/bad password/forged cookie/sign-out, a real `setHoliday`/`clearHoliday` server-action round trip incl. zod rejection, and CSV export in both layouts.
 - **Board: cell content no longer paints above the sticky day header** — the sticky day-header row and the various in-flow board elements were tied or inverted on `z-index` inside one shared stacking context, so the per-cell copy button, an open card's fly-outs, and the status-transition popover all painted over the header while scrolling. Re-ordered to a documented ladder (comment above `// ── Theme toggle` in [BoardClient.tsx](src/components/board/BoardClient.tsx)): header now `z-[35]`, open-card wrapper `z-[25]` ([EmployeeCard.tsx](src/components/board/EmployeeCard.tsx)), status popover and copy button unchanged (`z-30`/`z-20`) — all still below every modal/popover/drag-clone layer. Deliberately not solved with `isolation`/`contain` on `main` or a row, which would trap `@hello-pangea/dnd`'s dragged clone behind later rows mid-drag.
-
-## Board: site picker must stay inside the viewport and scroll
-
-Type: bug, board polish.
-
-Symptom:
-Opening "assign to site" on a card when many sites are active, the list of sites grows past the top edge of the screen. The first entries (and the "Assign to site" heading) are unreachable, and since `html, body { overflow: hidden }` ([globals.css:8](src/styles/globals.css#L8)) the page cannot be scrolled to get to them either.
-
-Root cause:
-[SitePickerPopover.tsx](src/components/board/modals/SitePickerPopover.tsx) is `position: fixed` and anchored by its **bottom** edge to the button that opened it (`--picker-bottom`, set in the `useLayoutEffect` at line 28–33; CSS in [globals.css:710](src/styles/globals.css#L710)). It has no `max-height` and no internal scroll container, so it simply grows upward. The card that opens it usually sits in the pool at the bottom of the screen, so "upward" is the whole viewport — and with more sites than fit, off it.
-
-Requirements:
-
-- The popover never extends beyond the viewport, whatever the number of sites and whatever the anchor position.
-- When the list is taller than the available space, the site list scrolls internally; the "Assign to site" heading stays pinned at the top and the "Back to pool" entry (when present) stays pinned at the bottom, both always reachable.
-- Anchoring stays the same (opens upward from the button) — this is a clamp, not a redesign. Flipping to open downward when there is more room below is a nice-to-have, not required.
-- Works with `--ui-scale` ≠ 1 and on a phone-height viewport.
-
-Implementation:
-
-- In the `useLayoutEffect`, next to `--picker-left`/`--picker-bottom`, set a third variable: `--picker-max-h = max(MIN, sitePickerFor.top - 8 - MARGIN)` px, where 8 is the existing gap above the button and `MARGIN` ~16px keeps it off the very top edge; `MIN` ~120px so the heading plus a couple of rows always show. `sitePickerFor.top` is the opening button's `getBoundingClientRect().top` (see `onAssignToSite` in [EmployeeCard.tsx:114,182](src/components/board/EmployeeCard.tsx#L114); the `SitePickerTarget` type is in [board/types.ts:15](src/components/board/types.ts#L15)). Nothing else in the anchor needs to change.
-- [globals.css](src/styles/globals.css) `.site-picker`: add `max-height: var(--picker-max-h, none);`. `SiteDayCopyPopover` shares the class but never sets the variable, so it is unaffected.
-- Restructure the popover's root to `flex flex-col` (keep `overflow-hidden` and the rounding on the root). Heading: `flex-shrink-0`. Wrap the `projects.map(...)` buttons in `<div className="min-h-0 flex-1 overflow-y-auto">`. The divider + "Back to pool" block: `flex-shrink-0`.
-- If you do the optional flip: add `bottom: rect.bottom` to the anchor, and when `spaceAbove < ~240px && spaceBelow > spaceAbove` set `--picker-top` and `bottom: auto` instead — [SiteDayCopyPopover.tsx:57](src/components/board/modals/SiteDayCopyPopover.tsx#L57) already shows the inline-style override pattern for a top-anchored `.site-picker`.
-
-Acceptance criteria:
-
-- Seed 40 active sites, open the picker from a pool card on Monday: the popover's top edge is on screen, the heading is visible, the list scrolls with the mouse wheel and by keyboard (Tab through entries scrolls them into view), "Back to pool" (from a project card) is always visible without scrolling the list.
-- Same at 80% and 120% UI scale, and in a 600px-tall window.
-- Component test (Vitest, `test/components/`): render `SitePickerPopover` directly with ~40 projects and `sitePickerFor.top = 100` under jsdom (`window.innerHeight` defaults to 768) and assert `--picker-max-h` equals `100 − 8 − MARGIN` px and the list container has `overflow-y-auto`. jsdom does no layout, so assert the computed variable and structure, not pixels.
+- **Board: site picker stays inside the viewport and scrolls** — [SitePickerPopover.tsx](src/components/board/modals/SitePickerPopover.tsx) sets `--picker-max-h` (`max(120, anchorTop − 8 − 16)` px, via exported `pickerMaxHeight`) next to its existing anchor variables; `.site-picker` in [globals.css](src/styles/globals.css) reads it as `max-height` (unset → `none`, so `SiteDayCopyPopover` is unaffected). Root is `flex flex-col`; the heading and the "Back to pool" block are `flex-shrink-0`, the site list is a `min-h-0 flex-1 overflow-y-auto` container. UI scale only changes the root font size, so the viewport-pixel math needs no adjustment. Optional downward flip not done. Covered by [SitePickerPopover.test.tsx](test/components/SitePickerPopover.test.tsx). Note: the roadmap's suggested test value `top = 100` falls under the 120px floor (100 − 8 − 16 = 76), so the test uses `top = 400` for the clamp case and checks the floor separately.
 
 ## Sites: default initial status for new sites (company setting)
 

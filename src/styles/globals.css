@@ -711,4 +711,6 @@ html {
   position: fixed;
   left: var(--picker-left);
   bottom: var(--picker-bottom);
+  /* Only SitePickerPopover sets this; SiteDayCopyPopover stays unclamped. */
+  max-height: var(--picker-max-h, none);
 }
