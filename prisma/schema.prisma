@@ -35,19 +35,19 @@ model User {
 }
 
 model Session {
-  id        String   @id @default(cuid())
-  expiresAt DateTime
-  token     String   @unique
-  createdAt DateTime @default(now())
-  updatedAt DateTime @updatedAt
-  ipAddress String?
-  userAgent String?
+  id             String   @id @default(cuid())
+  expiresAt      DateTime
+  token          String   @unique
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+  ipAddress      String?
+  userAgent      String?
   // Better Auth admin plugin field. Unused by the app (no impersonation), but
   // better-auth >=1.7 validates the schema at startup and rejects every auth
   // request with SCHEMA_MISMATCH if a plugin-declared column is missing.
   impersonatedBy String?
-  userId    String
-  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  userId         String
+  user           User     @relation(fields: [userId], references: [id], onDelete: Cascade)
 }
 
 model Account {
@@ -62,18 +62,18 @@ model Account {
   accessTokenExpiresAt  DateTime?
   refreshTokenExpiresAt DateTime?
   scope                 String?
-  password              String?   // Used for email/password credentials login
+  password              String? // Used for email/password credentials login
   createdAt             DateTime  @default(now())
   updatedAt             DateTime  @updatedAt
 }
 
 model Verification {
-  id         String    @id @default(cuid())
+  id         String   @id @default(cuid())
   identifier String
   value      String
   expiresAt  DateTime
-  createdAt  DateTime  @default(now())
-  updatedAt  DateTime  @updatedAt
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
 }
 
 // ==========================================
@@ -81,15 +81,15 @@ model Verification {
 // ==========================================
 
 model Employee {
-  id          String         @id @default(cuid())
-  name        String
-  initials    String
-  img         String?        // Profile image URL
-  role        String?        // e.g., "Foreman", "Apprentice"
-  startDate   DateTime?      @db.Date
-  endDate     DateTime?      @db.Date
-  createdAt   DateTime       @default(now())
-  updatedAt   DateTime       @updatedAt
+  id        String    @id @default(cuid())
+  name      String
+  initials  String
+  img       String? // Profile image URL
+  role      String? // e.g., "Foreman", "Apprentice"
+  startDate DateTime? @db.Date
+  endDate   DateTime? @db.Date
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
 
   assignments    Assignment[]
   availabilities Availability[]
@@ -97,18 +97,18 @@ model Employee {
 }
 
 model Project {
-  id          String    @id @default(cuid())
+  id          String   @id @default(cuid())
   name        String
   description String?
-  status      String    @default("planned") // planned | active | on_hold | done | inactive
-  createdAt   DateTime  @default(now())
-  updatedAt   DateTime  @updatedAt
+  status      String   @default("planned") // planned | active | on_hold | done | inactive
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
 
   constructionManagerId String?
   constructionManager   User?   @relation(fields: [constructionManagerId], references: [id], onDelete: SetNull)
 
-  assignments        Assignment[]
-  statusTransitions  ProjectStatusTransition[]
+  assignments       Assignment[]
+  statusTransitions ProjectStatusTransition[]
 }
 
 model ProjectStatusTransition {
@@ -116,7 +116,7 @@ model ProjectStatusTransition {
   projectId     String
   project       Project  @relation(fields: [projectId], references: [id], onDelete: Cascade)
   weekStartDate DateTime @db.Date
-  status        String   // planned | active | on_hold | done | inactive
+  status        String // planned | active | on_hold | done | inactive
   createdAt     DateTime @default(now())
 
   @@unique([projectId, weekStartDate])
@@ -124,12 +124,12 @@ model ProjectStatusTransition {
 }
 
 model Week {
-  id          String         @id @default(cuid())
-  startDate   DateTime       @unique @db.Date
-  endDate     DateTime       @db.Date
-  isCurrent   Boolean        @default(false)
-  createdAt   DateTime       @default(now())
-  updatedAt   DateTime       @updatedAt
+  id        String   @id @default(cuid())
+  startDate DateTime @unique @db.Date
+  endDate   DateTime @db.Date
+  isCurrent Boolean  @default(false)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
 
   assignments    Assignment[]
   availabilities Availability[]
@@ -142,17 +142,17 @@ enum DayPart {
 }
 
 model Assignment {
-  id         String   @id @default(cuid())
-  date       DateTime @db.Date
-  dayPart    DayPart  @default(full_day)
-  weekId     String
-  week       Week     @relation(fields: [weekId], references: [id], onDelete: Cascade)
+  id      String   @id @default(cuid())
+  date    DateTime @db.Date
+  dayPart DayPart  @default(full_day)
+  weekId  String
+  week    Week     @relation(fields: [weekId], references: [id], onDelete: Cascade)
 
   employeeId String
   employee   Employee @relation(fields: [employeeId], references: [id], onDelete: Cascade)
 
-  projectId  String?
-  project    Project? @relation(fields: [projectId], references: [id], onDelete: SetNull)
+  projectId String?
+  project   Project? @relation(fields: [projectId], references: [id], onDelete: SetNull)
 
   @@unique([employeeId, date, dayPart])
   @@index([weekId, date])
@@ -167,7 +167,7 @@ model Availability {
   week       Week     @relation(fields: [weekId], references: [id], onDelete: Cascade)
   date       DateTime @db.Date
   dayPart    DayPart  @default(full_day)
-  status     String   // "sick" | "vacation"
+  status     String // "sick" | "vacation"
   createdAt  DateTime @default(now())
 
   @@unique([employeeId, date, dayPart])
@@ -190,15 +190,17 @@ model EmployeeDayComment {
 model Holiday {
   id        String   @id @default(cuid())
   date      DateTime @unique @db.Date
-  type      String   // "public_holiday" | "company_holiday"
+  type      String // "public_holiday" | "company_holiday"
   createdAt DateTime @default(now())
 }
 
 // Single row (id always "singleton") holding company-wide settings.
 model CompanySettings {
-  id          String   @id
-  hoursPerDay Int      @default(8)
-  updatedAt   DateTime @updatedAt
+  id                String   @id
+  hoursPerDay       Int      @default(8)
+  /// Initial status for newly created/imported sites: planned | active | on_hold
+  defaultSiteStatus String   @default("planned")
+  updatedAt         DateTime @updatedAt
 }
 
 model UserPreference {
@@ -208,7 +210,7 @@ model UserPreference {
   accentColor String? // hex, e.g. "#4f7cf0"
   amColor     String? // AM hue, e.g. "#dcbe7d"
   pmColor     String? // PM hue, e.g. "#82aafa"
-  uiScale     Float?  // e.g. 1.0
+  uiScale     Float? // e.g. 1.0
   theme       String? // "light" | "dark" | null (system default = dark)
   locale      String? // e.g. "en" | "de"
 }
@@ -216,10 +218,10 @@ model UserPreference {
 model AuditLog {
   id        String   @id @default(cuid())
   createdAt DateTime @default(now())
-  action    String   // create | update | delete | upsert | createMany | updateMany | deleteMany
-  model     String   // Assignment | Employee | Project | …
-  path      String?  // HTTP referer (which page triggered the change)
-  payload   Json?    // prisma args at call time
+  action    String // create | update | delete | upsert | createMany | updateMany | deleteMany
+  model     String // Assignment | Employee | Project | …
+  path      String? // HTTP referer (which page triggered the change)
+  payload   Json? // prisma args at call time
 
   @@index([createdAt(sort: Desc)])
   @@index([model])

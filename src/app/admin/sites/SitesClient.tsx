@@ -4,12 +4,14 @@ import React, { useEffect, useLayoutEffect, useRef, useState, useMemo, useTransi
 import { useRouter } from "next/navigation";
 import { useLocale, useTranslations } from "next-intl";
 import { Sidebar } from "~/components/Sidebar";
-import type { ProjectStatus } from "~/types";
+import type { InitialSiteStatus, ProjectStatus } from "~/types";
 import { getSuperStatus, ALLOWED_TRANSITIONS } from "~/types";
+import { StatusChoice } from "~/components/StatusChoice";
+import { statusChipClass } from "~/components/statusChipStyles";
 import { createSite, updateSite, deleteSite, getSiteTransitions, setSiteTransition, deleteSiteTransition, bulkCreateSites, bulkUpdateSites } from "~/server/actions/sites";
 import { addUtcDays, normalizeWeekStart, toDateParam, formatWeekLabel } from "~/lib/week";
 
-// â”€â”€ Types â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// ── Types ─────────────────────────────────────────────────────────────────────
 
 type Manager = { id: string; name: string };
 
@@ -50,15 +52,18 @@ type FormState = {
   name: string;
   description: string;
   constructionManagerId: string;
+  /** Create mode only — existing sites change status via SiteStatusPanel. */
+  status: InitialSiteStatus;
 };
 
 const EMPTY_FORM: FormState = {
   name: "",
   description: "",
   constructionManagerId: "",
+  status: "planned",
 };
 
-// â”€â”€ Status meta â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// ── Status meta ───────────────────────────────────────────────────────────────
 
 const STATUS_BADGE: Record<ProjectStatus, string> = {
   planned:  "bg-[var(--color-status-planned-bg)] text-[var(--color-status-planned-txt)] border border-[var(--color-border-subtle)]",
@@ -68,23 +73,7 @@ const STATUS_BADGE: Record<ProjectStatus, string> = {
   inactive: "bg-[var(--color-status-inactive-bg)] text-[var(--color-status-inactive-txt)] border border-[var(--color-border-subtle)]",
 };
 
-const STATUS_CHIP_BG: Record<ProjectStatus, string> = {
-  planned:  "bg-[var(--color-status-planned-bg)]",
-  active:   "bg-[var(--color-status-active-bg)]",
-  on_hold:  "bg-[var(--color-status-hold-bg)]",
-  done:     "bg-[var(--color-status-done-bg)]",
-  inactive: "bg-[var(--color-status-inactive-bg)]",
-};
-
-const STATUS_CHIP_TEXT: Record<ProjectStatus, string> = {
-  planned:  "text-[var(--color-status-planned-txt)]",
-  active:   "text-[var(--color-status-active-txt)]",
-  on_hold:  "text-[var(--color-status-hold-txt)]",
-  done:     "text-[var(--color-status-done-txt)]",
-  inactive: "text-[var(--color-status-inactive-txt)]",
-};
-
-// â”€â”€ Helpers â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// ── Helpers ───────────────────────────────────────────────────────────────────
 
 const formatDate = (d: Date | null, locale: string) =>
   d ? d.toLocaleDateString(locale, { day: "2-digit", month: "short", year: "numeric" }) : "—";
@@ -92,7 +81,7 @@ const formatDate = (d: Date | null, locale: string) =>
 const LOAD_STEP = 4;
 const INIT_RANGE = 4;
 
-// â”€â”€ Sub-components â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// ── Sub-components ────────────────────────────────────────────────────────────
 
 function StatusBadge({ status }: { status: ProjectStatus }) {
   const tStatus = useTranslations("Status");
@@ -109,7 +98,7 @@ const CloseIcon = () => (
   </svg>
 );
 
-// â”€â”€ Site form panel â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// ── Site form panel ───────────────────────────────────────────────────────────
 
 function SiteFormPanel({
   form, managers, saving, onClose, onChange, onSave,
@@ -161,6 +150,16 @@ function SiteFormPanel({
               {managers.map((m) => <option key={m.id} value={m.id}>{m.name}</option>)}
             </select>,
           )}
+          {!isEdit && field(t("initialStatus"),
+            <>
+              <StatusChoice
+                value={form.status}
+                onChange={(status) => onChange({ ...form, status })}
+                label={t("initialStatus")}
+              />
+              <p className="text-[11px] text-[var(--color-text-faint)]">{t("initialStatusHint")}</p>
+            </>,
+          )}
         </div>
         <div className="flex items-center justify-end gap-2 border-t border-[var(--color-border-subtle)] px-5 py-4">
           <button type="button" onClick={onClose}
@@ -177,7 +176,7 @@ function SiteFormPanel({
   );
 }
 
-// â”€â”€ Delete confirm panel â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// ── Delete confirm panel ──────────────────────────────────────────────────────
 
 function DeleteConfirmPanel({
   site, deleting, onClose, onConfirm,
@@ -209,7 +208,7 @@ function DeleteConfirmPanel({
   );
 }
 
-// â”€â”€ Status transition panel â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// ── Status transition panel ───────────────────────────────────────────────────
 
 type TransitionEntry = { weekStartIso: string; status: ProjectStatus };
 
@@ -485,15 +484,11 @@ function SiteStatusPanel({
                         key={s}
                         type="button"
                         onClick={() => { setPickedStatus(s); setWarnOngoing(false); setWarnOngoingAfter(false); setBlockMsg(null); }}
-                        className={`rounded-lg px-3 py-1.5 text-xs font-medium transition-all ${
-                          pickedStatus === s
-                            ? `${STATUS_CHIP_BG[s]} ${STATUS_CHIP_TEXT[s]} ring-1 ring-white/30`
-                            : "bg-[var(--color-bg-surface)] text-[var(--color-text-muted)] hover:text-[var(--color-text-secondary)]"
-                        }`}
+                        className={statusChipClass(s, pickedStatus === s)}
                       >
                         {tStatus(s)}
                         {(getSuperStatus(currentEffective) === "completed" && getSuperStatus(s) === "ongoing") || wouldAffectLater ? (
-                          <span className="ml-1 text-[var(--color-warn-text)]">âš </span>
+                          <span className="ml-1 text-[var(--color-warn-text)]">⚠</span>
                         ) : null}
                       </button>
                     );
@@ -512,7 +507,7 @@ function SiteStatusPanel({
               </div>
             )}
 
-            {/* Warning: completed â†’ ongoing */}
+            {/* Warning: completed → ongoing */}
             {warnOngoing && isCompletedToOngoing && (
               <div className="flex items-start gap-3 rounded-lg border border-[var(--color-warn-border)] bg-[var(--color-warn-bg)] px-3 py-3">
                 <svg className="mt-0.5 flex-shrink-0 text-[var(--color-warn-text)]" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
@@ -649,25 +644,39 @@ function SiteStatusPanel({
   );
 }
 
-// â”€â”€ Import/export types & panels â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// ── Import/export types & panels ──────────────────────────────────────────────
 
 type ImportedSite = {
   name: string;
   description: string | null;
 };
 
+/** Initial-status row shown in both import panels' footers. */
+function ImportStatusRow({ value, onChange }: { value: InitialSiteStatus; onChange: (s: InitialSiteStatus) => void }) {
+  const t = useTranslations("Sites");
+  return (
+    <div className="flex flex-col gap-1.5 border-t border-[var(--color-border-subtle)] px-5 py-3 flex-shrink-0">
+      <p className="text-[11px] font-semibold uppercase tracking-wider text-[var(--color-text-muted)]">{t("initialStatus")}</p>
+      <StatusChoice value={value} onChange={onChange} label={t("initialStatus")} />
+    </div>
+  );
+}
+
 function SiteListImportPanel({
   onClose,
   onImport,
   importing,
+  defaultSiteStatus,
 }: {
   onClose: () => void;
-  onImport: (items: ImportedSite[]) => void;
+  onImport: (items: ImportedSite[], status: InitialSiteStatus) => void;
   importing: boolean;
+  defaultSiteStatus: InitialSiteStatus;
 }) {
   const t = useTranslations("Sites");
   const tCommon = useTranslations("Common");
   const [text, setText] = useState("");
+  const [status, setStatus] = useState(defaultSiteStatus);
   const parsed: ImportedSite[] = text
     .split("\n")
     .map((l) => l.trim())
@@ -718,12 +727,14 @@ function SiteListImportPanel({
           )}
         </div>
 
+        <ImportStatusRow value={status} onChange={setStatus} />
+
         <div className="flex items-center justify-end gap-2 border-t border-[var(--color-border-subtle)] px-5 py-4 flex-shrink-0">
           <button type="button" onClick={onClose}
             className="rounded-lg px-4 py-2 text-sm text-[var(--color-text-secondary)] transition-colors hover:bg-[var(--color-border-subtle)] hover:text-[var(--color-text-primary)]">
             {tCommon("cancel")}
           </button>
-          <button type="button" onClick={() => onImport(parsed)}
+          <button type="button" onClick={() => onImport(parsed, status)}
             disabled={parsed.length === 0 || importing}
             className="rounded-lg bg-[var(--color-accent)] px-4 py-2 text-sm font-medium text-white transition-opacity disabled:opacity-40 hover:opacity-90">
             {importing ? tCommon("importing") : t("importNCount", { count: parsed.length })}
@@ -740,15 +751,18 @@ function SiteJsonImportPanel({
   importing,
   parsed,
   error,
+  defaultSiteStatus,
 }: {
   onClose: () => void;
-  onImport: () => void;
+  onImport: (status: InitialSiteStatus) => void;
   importing: boolean;
   parsed: ImportedSite[] | null;
   error: string | null;
+  defaultSiteStatus: InitialSiteStatus;
 }) {
   const t = useTranslations("Sites");
   const tCommon = useTranslations("Common");
+  const [status, setStatus] = useState(defaultSiteStatus);
   return (
     <>
       <div className="fixed inset-0 z-40 bg-black/50" onClick={onClose} />
@@ -789,12 +803,14 @@ function SiteJsonImportPanel({
           )}
         </div>
 
+        <ImportStatusRow value={status} onChange={setStatus} />
+
         <div className="flex items-center justify-end gap-2 border-t border-[var(--color-border-subtle)] px-5 py-4 flex-shrink-0">
           <button type="button" onClick={onClose}
             className="rounded-lg px-4 py-2 text-sm text-[var(--color-text-secondary)] transition-colors hover:bg-[var(--color-border-subtle)] hover:text-[var(--color-text-primary)]">
             {tCommon("cancel")}
           </button>
-          <button type="button" onClick={onImport}
+          <button type="button" onClick={() => onImport(status)}
             disabled={!parsed || parsed.length === 0 || importing}
             className="rounded-lg bg-[var(--color-accent)] px-4 py-2 text-sm font-medium text-white transition-opacity disabled:opacity-40 hover:opacity-90">
             {importing ? tCommon("importing") : t("importNCount", { count: parsed?.length ?? 0 })}
@@ -805,18 +821,21 @@ function SiteJsonImportPanel({
   );
 }
 
-// â”€â”€ Main component â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// ── Main component ────────────────────────────────────────────────────────────
 
 export function SitesClient({
   sites: initialSites,
   managers,
   years,
   siteYears,
+  defaultSiteStatus,
 }: {
   sites: Site[];
   managers: Manager[];
   years: number[];
   siteYears: Record<string, number[]>;
+  /** Company setting; preselects the create form and import panels. */
+  defaultSiteStatus: InitialSiteStatus;
 }) {
   const router = useRouter();
   const t = useTranslations("Sites");
@@ -953,10 +972,10 @@ export function SitesClient({
     e.target.value = "";
   };
 
-  const handleListImport = async (items: ImportedSite[]) => {
+  const handleListImport = async (items: ImportedSite[], status: InitialSiteStatus) => {
     setImporting(true);
     try {
-      await bulkCreateSites(items);
+      await bulkCreateSites(items, status);
       setListImportOpen(false);
       startTransition(() => router.refresh());
     } finally {
@@ -964,11 +983,11 @@ export function SitesClient({
     }
   };
 
-  const handleJsonImport = async () => {
+  const handleJsonImport = async (status: InitialSiteStatus) => {
     if (!jsonImportParsed) return;
     setImporting(true);
     try {
-      await bulkCreateSites(jsonImportParsed);
+      await bulkCreateSites(jsonImportParsed, status);
       setJsonImportParsed(null);
       setJsonImportError(null);
       startTransition(() => router.refresh());
@@ -977,7 +996,7 @@ export function SitesClient({
     }
   };
 
-  const openAdd = () => { setForm(EMPTY_FORM); setFormOpen(true); };
+  const openAdd = () => { setForm({ ...EMPTY_FORM, status: defaultSiteStatus }); setFormOpen(true); };
 
   const openEdit = (site: Site) => {
     setForm({
@@ -985,6 +1004,7 @@ export function SitesClient({
       name: site.name,
       description: site.description ?? "",
       constructionManagerId: site.constructionManagerId ?? "",
+      status: "planned", // not rendered or sent in edit mode
     });
     setFormOpen(true);
   };
@@ -1005,6 +1025,7 @@ export function SitesClient({
           name: form.name,
           description: form.description || null,
           constructionManagerId: form.constructionManagerId || null,
+          status: form.status,
         });
       }
       setFormOpen(false);
@@ -1350,18 +1371,20 @@ export function SitesClient({
       {listImportOpen && (
         <SiteListImportPanel
           onClose={() => setListImportOpen(false)}
-          onImport={(items) => void handleListImport(items)}
+          onImport={(items, status) => void handleListImport(items, status)}
           importing={importing}
+          defaultSiteStatus={defaultSiteStatus}
         />
       )}
 
       {(jsonImportParsed ?? jsonImportError) && (
         <SiteJsonImportPanel
           onClose={() => { setJsonImportParsed(null); setJsonImportError(null); }}
-          onImport={() => void handleJsonImport()}
+          onImport={(status) => void handleJsonImport(status)}
           importing={importing}
           parsed={jsonImportParsed}
           error={jsonImportError}
+          defaultSiteStatus={defaultSiteStatus}
         />
       )}
       </div>

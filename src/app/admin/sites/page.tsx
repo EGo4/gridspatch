@@ -5,10 +5,11 @@ import type { ProjectStatus } from "~/types";
 import { toDateParam } from "~/lib/week";
 import { requireSessionPage } from "~/server/better-auth/roles";
 import { getActivityYears } from "~/server/services/activityYears";
+import { getCompanySettings } from "~/server/actions/settings";
 
 export default async function SitesPage() {
   await requireSessionPage();
-  const [rows, managers, activityYears] = await Promise.all([
+  const [rows, managers, activityYears, settings] = await Promise.all([
     db.project.findMany({
       orderBy: { name: "asc" },
       include: {
@@ -18,6 +19,7 @@ export default async function SitesPage() {
     }),
     listConstructionManagers(),
     getActivityYears(db),
+    getCompanySettings(),
   ]);
 
   const todayIso = toDateParam(new Date());
@@ -49,6 +51,7 @@ export default async function SitesPage() {
       managers={managers}
       years={activityYears.years}
       siteYears={activityYears.projectYears}
+      defaultSiteStatus={settings.defaultSiteStatus}
     />
   );
 }

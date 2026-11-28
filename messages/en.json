@@ -157,7 +157,9 @@
     "selectAllAria": "Select all",
     "selectRowAria": "Select {name}",
     "firstActiveDate": "Start",
-    "doneDate": "End"
+    "doneDate": "End",
+    "initialStatus": "Initial status",
+    "initialStatusHint": "Default set in Company settings."
   },
   "Users": {
     "title": "Users",
@@ -365,7 +367,9 @@
     "hoursPerDayLabel": "Hours per full day",
     "hoursPerDayHint": "Used to calculate hours worked in exports.",
     "saved": "Settings saved",
-    "errorGeneric": "Something went wrong"
+    "errorGeneric": "Something went wrong",
+    "defaultSiteStatusLabel": "Default status for new sites",
+    "defaultSiteStatusHint": "Applied when anyone creates or imports a site; it can still be changed per site on creation."
   },
   "Profile": {
     "title": "Account",

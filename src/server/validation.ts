@@ -7,6 +7,7 @@
 
 import { z } from "zod";
 import { ROLE_KEYS } from "~/lib/roles";
+import { INITIAL_SITE_STATUSES } from "~/types";
 
 /**
  * A DB id. Loosely validated (non-empty, bounded) rather than locked to
@@ -37,6 +38,8 @@ export const zAvailabilityStatus = z.enum(["sick", "vacation", "school"]);
 export const zEmployeeRole = z.enum(ROLE_KEYS).nullable().optional();
 export const zHolidayType = z.enum(["public_holiday", "company_holiday"]);
 export const zProjectStatus = z.enum(["planned", "active", "on_hold", "done", "inactive"]);
+/** Not zProjectStatus — that would let the end states done/inactive through. */
+export const zInitialSiteStatus = z.enum(INITIAL_SITE_STATUSES);
 export const zUserRole = z.enum(["construction_manager", "hr", "admin"]);
 export const zLocale = z.enum(["en", "de"]);
 export const zTheme = z.enum(["dark", "light"]);

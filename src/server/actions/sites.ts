@@ -2,11 +2,13 @@
 
 import { z } from "zod";
 import { db } from "~/server/db";
-import type { ProjectStatus } from "~/types";
+import type { InitialSiteStatus, ProjectStatus } from "~/types";
 import { getSuperStatus, ALLOWED_TRANSITIONS } from "~/types";
 import { normalizeWeekStart, toDateParam } from "~/lib/week";
 import { requireSession } from "~/server/better-auth/roles";
-import { zDateIso, zId, zProjectStatus } from "~/server/validation";
+import { zDateIso, zId, zInitialSiteStatus, zProjectStatus } from "~/server/validation";
+import { getCompanySettings } from "~/server/actions/settings";
+import { createSiteRecord } from "~/server/services/sites";
 
 const zSiteName = z.string().trim().min(1).max(200);
 const zDescription = z.string().trim().max(4000).nullable().optional();
@@ -33,22 +35,24 @@ const createSiteSchema = z.object({
   name: zSiteName,
   description: zDescription,
   constructionManagerId: zId.nullable().optional(),
+  status: zInitialSiteStatus.optional(),
 });
+
+/** Explicit choice from the form wins; otherwise the company default applies. */
+async function resolveInitialStatus(status: InitialSiteStatus | undefined): Promise<InitialSiteStatus> {
+  return status ?? (await getCompanySettings()).defaultSiteStatus;
+}
 
 export async function createSite(input: {
   name: string;
   description?: string | null;
   constructionManagerId?: string | null;
+  status?: InitialSiteStatus;
 }) {
   await requireSession();
   const parsed = createSiteSchema.parse(input);
-  const site = await db.project.create({
-    data: {
-      name: parsed.name,
-      description: parsed.description?.trim() ?? null,
-      constructionManagerId: parsed.constructionManagerId ?? null,
-    },
-  });
+  const status = await resolveInitialStatus(parsed.status);
+  const site = await createSiteRecord(db, { ...parsed, status });
   return { id: site.id };
 }
 
@@ -200,8 +204,10 @@ export async function bulkCreateSites(
     name: string;
     description?: string | null;
   }>,
+  status?: InitialSiteStatus,
 ): Promise<{ created: number; errors: number }> {
   await requireSession();
+  const initialStatus = await resolveInitialStatus(zInitialSiteStatus.optional().parse(status));
   let created = 0;
   let errors = 0;
   for (const rawItem of items) {
@@ -212,12 +218,7 @@ export async function bulkCreateSites(
     }
     const item = result.data;
     try {
-      await db.project.create({
-        data: {
-          name: item.name,
-          description: item.description?.trim() ?? null,
-        },
-      });
+      await createSiteRecord(db, { ...item, status: initialStatus });
       created++;
     } catch {
       errors++;

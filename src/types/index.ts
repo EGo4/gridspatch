@@ -11,6 +11,13 @@ export type Employee = {
 
 export type ProjectStatus = "planned" | "active" | "on_hold" | "done" | "inactive";
 
+/**
+ * Statuses a site may be *created* with (company default + create-form quick
+ * select). `done`/`inactive` are end states and deliberately excluded.
+ */
+export const INITIAL_SITE_STATUSES = ["planned", "active", "on_hold"] as const;
+export type InitialSiteStatus = (typeof INITIAL_SITE_STATUSES)[number];
+
 export type ProjectSuperStatus = "preparation" | "ongoing" | "completed";
 
 export const getSuperStatus = (status: ProjectStatus): ProjectSuperStatus => {

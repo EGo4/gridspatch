@@ -5,17 +5,26 @@ import { useRouter } from "next/navigation";
 import { useTranslations } from "next-intl";
 import { Sidebar } from "~/components/Sidebar";
 import { updateCompanySettings } from "~/server/actions/settings";
+import { StatusChoice } from "~/components/StatusChoice";
+import type { InitialSiteStatus } from "~/types";
 
 const inputCls =
   "w-full rounded-lg border border-[var(--color-border-subtle)] bg-[var(--color-bg-input)] px-3 py-2 text-sm text-[var(--color-text-primary)] placeholder-[var(--color-text-faint)] outline-none focus:border-[var(--color-accent)] transition-colors";
 
-export function SettingsClient({ hoursPerDay }: { hoursPerDay: number }) {
+export function SettingsClient({
+  hoursPerDay,
+  defaultSiteStatus: initialDefaultSiteStatus,
+}: {
+  hoursPerDay: number;
+  defaultSiteStatus: InitialSiteStatus;
+}) {
   const router = useRouter();
   const t = useTranslations("Settings");
   const tCommon = useTranslations("Common");
   const [navSidebarOpen, setNavSidebarOpen] = useState(false);
 
   const [value, setValue] = useState(String(hoursPerDay));
+  const [defaultSiteStatus, setDefaultSiteStatus] = useState(initialDefaultSiteStatus);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
@@ -28,7 +37,7 @@ export function SettingsClient({ hoursPerDay }: { hoursPerDay: number }) {
     setSuccessMsg(null);
     setSaving(true);
     try {
-      await updateCompanySettings(parsed);
+      await updateCompanySettings({ hoursPerDay: parsed, defaultSiteStatus });
       setSuccessMsg(t("saved"));
       router.refresh();
     } catch (e) {
@@ -90,6 +99,18 @@ export function SettingsClient({ hoursPerDay }: { hoursPerDay: number }) {
                     className={inputCls}
                   />
                   <p className="text-[11px] text-[var(--color-text-faint)]">{t("hoursPerDayHint")}</p>
+                </div>
+
+                <div className="flex flex-col gap-1.5">
+                  <label className="text-[11px] font-semibold uppercase tracking-wider text-[var(--color-text-muted)]">
+                    {t("defaultSiteStatusLabel")}
+                  </label>
+                  <StatusChoice
+                    value={defaultSiteStatus}
+                    onChange={setDefaultSiteStatus}
+                    label={t("defaultSiteStatusLabel")}
+                  />
+                  <p className="text-[11px] text-[var(--color-text-faint)]">{t("defaultSiteStatusHint")}</p>
                 </div>
               </div>
 

@@ -157,7 +157,9 @@
     "selectAllAria": "Alle auswählen",
     "selectRowAria": "{name} auswählen",
     "firstActiveDate": "Start",
-    "doneDate": "Ende"
+    "doneDate": "Ende",
+    "initialStatus": "Anfangsstatus",
+    "initialStatusHint": "Standard wird in den Firmeneinstellungen festgelegt."
   },
   "Users": {
     "title": "Benutzer",
@@ -365,7 +367,9 @@
     "hoursPerDayLabel": "Stunden pro vollem Tag",
     "hoursPerDayHint": "Wird zur Berechnung der Arbeitsstunden in Exporten verwendet.",
     "saved": "Einstellungen gespeichert",
-    "errorGeneric": "Etwas ist schiefgelaufen"
+    "errorGeneric": "Etwas ist schiefgelaufen",
+    "defaultSiteStatusLabel": "Standardstatus für neue Baustellen",
+    "defaultSiteStatusHint": "Gilt, wenn jemand eine Baustelle anlegt oder importiert; beim Anlegen kann er pro Baustelle geändert werden."
   },
   "Profile": {
     "title": "Konto",
