@@ -16,33 +16,7 @@ Order is based on practical relevance: core planning workflow first, security/ad
 - **Board: site picker stays inside the viewport and scrolls** — [SitePickerPopover.tsx](src/components/board/modals/SitePickerPopover.tsx) sets `--picker-max-h` (`max(120, anchorTop − 8 − 16)` px, via exported `pickerMaxHeight`) next to its existing anchor variables; `.site-picker` in [globals.css](src/styles/globals.css) reads it as `max-height` (unset → `none`, so `SiteDayCopyPopover` is unaffected). Root is `flex flex-col`; the heading and the "Back to pool" block are `flex-shrink-0`, the site list is a `min-h-0 flex-1 overflow-y-auto` container. UI scale only changes the root font size, so the viewport-pixel math needs no adjustment. Optional downward flip not done. Covered by [SitePickerPopover.test.tsx](test/components/SitePickerPopover.test.tsx). Note: the roadmap's suggested test value `top = 100` falls under the 120px floor (100 − 8 − 16 = 76), so the test uses `top = 400` for the clamp case and checks the floor separately.
 - **Default initial status for new sites + create-form quick select** — shipped together. Company setting `CompanySettings.defaultSiteStatus` (`planned | active | on_hold`, default `planned`; migration `company_settings_default_site_status`) edited on `/admin/settings` next to hours per day; `updateCompanySettings` now takes one object `{ hoursPerDay, defaultSiteStatus }` and stays admin-gated, `getCompanySettings` stays open and falls back to `planned` for a missing row or an out-of-range stored value. `zInitialSiteStatus` / `INITIAL_SITE_STATUSES` exclude the end states. Creation logic moved to [services/sites.ts](src/server/services/sites.ts) `createSiteRecord` (tested in [site-create.test.ts](test/site-create.test.ts)): a non-planned status writes `Project.status` plus one `ProjectStatusTransition` at the current week start in the same nested write; `planned` writes no transition. `createSite`/`bulkCreateSites` take an optional status and fall back to the company default server-side. [SitesClient.tsx](src/app/admin/sites/SitesClient.tsx): "Initial status" chip row on the create form (hidden in edit mode) and in both import panels' footers, preselected from the setting. Chip colours moved to [statusChipStyles.ts](src/components/statusChipStyles.ts), shared chip row is [StatusChoice.tsx](src/components/StatusChoice.tsx). Verified the nested write against the real dev DB (throwaway site → `active` + one transition at 2026-11-23, then deleted).
 - **Collapse guard follow-ups (audit of `693d461`)** — all three gaps and the cosmetics. (1) The picker-only flag cleanup in `assignToSite` is replaced by one effect in [BoardClient.tsx](src/components/board/BoardClient.tsx) that drops the stored collapse flag of any *project* row that holds people, whatever filled it; it is restricted to real project ids because `fullDayDroppableId("pool", day)` is literally the pool's own cell id and would otherwise wipe the pool's flag. (2) On-hold rows that still hold people render their cells read-only (`renderCell(..., { readOnly: true })`: dimmed, all drops disabled, no per-cell copy button; cards can still be dragged off or sent back to the pool) with an `onHoldStillAssigned` hint; empty on-hold rows stay a bare header. No server-side clearing. (3) Six component tests in [BoardClient.test.tsx](test/components/BoardClient.test.tsx), including a regression test that fails on the old code (row occupied on load, emptied → must stay open). Cosmetics: site-name button `disabled` on occupied rows, default-collapse seed reads `weekStatusMap`, dead `isPlanned` dimming removed (comment left saying why).
-
-## Fix all npm vulnerabilities
-
-Goal:
-`npm audit` reports zero vulnerabilities, and dependency drift is caught early from then on.
-
-Current state (as of this writing): 9 vulnerabilities — 1 critical, 6 high, 1 moderate, 1 low.
-
-| Package | Severity | Note |
-| --- | --- | --- |
-| better-auth ≤1.6.21 | critical | session/OAuth advisories, incl. stale sessions after user deletion |
-| next | high | Server Actions DoS, middleware bypass, SSRF — this app uses Server Actions everywhere |
-| postcss, sharp, js-yaml, kysely, brace-expansion | high | mostly transitive (next, better-auth toolchains) |
-| next-intl ≤4.9.1 | moderate | prototype pollution via translation catalog keys |
-| icu-minify | low | transitive of next-intl |
-
-Requirements:
-
-- `npm audit fix` resolves all of them without `--force` (confirmed by dry run), i.e. all fixes are inside the declared semver ranges — no major upgrade needed.
-- After the fix: `npm run check`, `npx prisma generate`, then a manual smoke test of login, board drag/drop, and export.
-- Pay attention to the `better-auth` jump (^1.3 → ≥1.6.22) — read its changelog for session/cookie behaviour changes before assuming the smoke test covers it.
-- Add a recurring check: `npm audit --audit-level=high` as part of `npm run check` or a CI step, so this does not silently rot again.
-
-Acceptance criteria:
-
-- `npm audit` reports 0 vulnerabilities.
-- Login, board mutations and export still work after the upgrade.
+- **npm audit back to 0 after GHSA-7589-6fvf-x4pw (`effect` ReDoS, high)** — published after the vulnerability sweep above; reached us via `prisma` → `@prisma/config`, which pins `effect` 3.21.0 exactly, and 6.19.3 is the last Prisma 6 release, so no in-range fix exists short of the Prisma 7 major. Added `effect: ^3.22.1` to the existing `@prisma/config` override block (resolves 3.22.5, same dependencies as 3.21.0). The lockfile change is only the `effect` entry: npm 11's full `--package-lock-only` re-resolution also dropped an optional peer (`@swc/helpers` under next-intl's nested `@swc/core`) that npm 10's `npm ci` then refuses as out of sync, so the committed lockfile was patched for `effect` alone instead. Verified with npm 10 `npm ci`, `prisma validate`/`generate`/`migrate status` (the CLI paths that load `@prisma/config`), `npm run check`, `npm run test`. Drop the override once a Prisma release pins `effect` ≥3.22.1.
 
 ## Excel and PDF export
 
