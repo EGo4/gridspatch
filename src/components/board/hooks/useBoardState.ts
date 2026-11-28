@@ -46,6 +46,8 @@ type UseBoardStateArgs = {
   dbAssignments: Assignment[];
   dbAvailability: Availability[];
   dbCommentCounts: Record<string, number>;
+  /** Effective status per project for the selected week (stale `Project.status` is not). */
+  weekStatusMap: Record<string, string>;
   selectedWeek: BoardWeek;
   weekDates: Record<DayName, string>;
   enqueue: (label: string, run: () => Promise<unknown>) => void;
@@ -68,6 +70,7 @@ export function useBoardState({
   dbAssignments,
   dbAvailability,
   dbCommentCounts,
+  weekStatusMap,
   selectedWeek,
   weekDates,
   enqueue,
@@ -115,15 +118,8 @@ export function useBoardState({
         next[targetId] = [...(next[targetId] ?? []), { employee, dayPart }];
         return next;
       });
-      // The site picker can put someone on a collapsed row, where the cells
-      // aren't rendered at all. Drop the stored collapse flag so the row stays
-      // open once it's empty again too, instead of snapping shut.
-      setCollapsedRows((prev) => {
-        if (!prev?.has(projectId)) return prev;
-        const next = new Set(prev);
-        next.delete(projectId);
-        return next;
-      });
+      // A stored collapse flag on the target row is dropped by the single
+      // occupied-row effect in BoardClient, which covers every assign path.
       setSitePickerFor(null);
       setOpenCardId(null);
       const dateIso = weekDates[day as DayName];
@@ -284,7 +280,7 @@ export function useBoardState({
       }
       // Default: sick-vacation section + all on-hold projects start collapsed.
       const defaults = new Set(["sick-vacation"]);
-      dbProjects.forEach((p) => { if (p.status === "on_hold") defaults.add(p.id); });
+      dbProjects.forEach((p) => { if ((weekStatusMap[p.id] ?? p.status) === "on_hold") defaults.add(p.id); });
       return defaults;
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps -- syncPending is read via ref on purpose: the queue draining must not trigger a rebuild from stale server props

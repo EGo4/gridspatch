@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useRef, useState, useTransition } from "react";
+import React, { useEffect, useMemo, useRef, useState, useTransition } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useLocale, useTranslations } from "next-intl";
@@ -74,6 +74,15 @@ interface BoardClientProps {
 // ── Constants ─────────────────────────────────────────────────────────────────
 
 const COLLAPSED_LS_KEY  = "gridspatch:collapsed-rows";
+
+/** True when any of a project row's 15 cells (5 days × full/AM/PM) holds someone. */
+const rowHasAssignments = (state: Record<string, EmployeeEntry[]>, projectId: string) =>
+  DAYS.some(
+    (day) =>
+      (state[fullDayDroppableId(projectId, day)]?.length ?? 0) > 0 ||
+      (state[preLunchDroppableId(projectId, day)]?.length ?? 0) > 0 ||
+      (state[afterLunchDroppableId(projectId, day)]?.length ?? 0) > 0,
+  );
 const FILTER_MANAGER_KEY = "gridspatch:filter-manager";
 const FILTER_YEAR_KEY = "gridspatch:filter-year";
 const PAST_WEEK_MUTE_KEY = "gridspatch:past-week-mute-until";
@@ -304,6 +313,7 @@ export function BoardClient({
     dbAssignments,
     dbAvailability,
     dbCommentCounts,
+    weekStatusMap,
     selectedWeek,
     weekDates,
     enqueue,
@@ -385,13 +395,27 @@ export function BoardClient({
   // visible cell needed), a collapsed row could end up holding people nobody
   // can see. So collapsing is only ever effective while a row is empty: any
   // assignment in any day/half of the week forces the row open.
-  const projectHasAssignments = (projectId: string) =>
-    DAYS.some(
-      (day) =>
-        (assignmentsState[fullDayDroppableId(projectId, day)]?.length ?? 0) > 0 ||
-        (assignmentsState[preLunchDroppableId(projectId, day)]?.length ?? 0) > 0 ||
-        (assignmentsState[afterLunchDroppableId(projectId, day)]?.length ?? 0) > 0,
+  const projectHasAssignments = (projectId: string) => rowHasAssignments(assignmentsState, projectId);
+
+  // Any path can fill a collapsed row — site picker, copy day/week, per-site
+  // day copy, split — and the row opens because isCollapsed is derived from
+  // live state. Its *stored* flag is dropped here, in one place for every
+  // path, so the row doesn't snap shut again the moment it empties.
+  // Only real project ids: "pool"/"sick-vacation" share the flag set, and
+  // fullDayDroppableId("pool", day) is literally the pool's own cell id.
+  const dbProjectIds = useMemo(() => new Set(dbProjects.map((p) => p.id)), [dbProjects]);
+  useEffect(() => {
+    if (!collapsedRows) return;
+    const occupied = [...collapsedRows].filter(
+      (id) => dbProjectIds.has(id) && rowHasAssignments(assignmentsState, id),
     );
+    if (occupied.length === 0) return;
+    setCollapsedRows((prev) => {
+      const next = new Set(prev);
+      occupied.forEach((id) => next.delete(id));
+      return next;
+    });
+  }, [assignmentsState, collapsedRows, dbProjectIds]);
 
   // ── Collapse toggle ───────────────────────────────────────────────────────
   const toggleCollapsed = (id: string) => {
@@ -725,7 +749,7 @@ export function BoardClient({
    * least one half-day card exists (or the user is dragging a half-day card
    * onto this day column so the drop zones need to be visible).
    */
-  const renderCell = (projectId: string, day: string) => {
+  const renderCell = (projectId: string, day: string, { readOnly = false }: { readOnly?: boolean } = {}) => {
     const fdId   = fullDayDroppableId(projectId, day);
     const preId  = preLunchDroppableId(projectId, day);
     const postId = afterLunchDroppableId(projectId, day);
@@ -736,6 +760,9 @@ export function BoardClient({
     const isDraggingPmHere   = draggingDay === day && draggingDayPart === "after_lunch";
     const isDraggingHalfHere = isDraggingAmHere || isDraggingPmHere;
     const isPubHoliday = isPublicHoliday(day);
+    // readOnly: an on-hold row still holding people. Shown so nobody is
+    // hidden, but nothing new may land on it; cards can still be moved off.
+    const dropDisabled = isPubHoliday || readOnly;
 
     const hasAm = (assignmentsState[preId]  ?? []).length > 0;
     const hasPm = (assignmentsState[postId] ?? []).length > 0;
@@ -756,12 +783,12 @@ export function BoardClient({
           day === activeDay ? "" : "hidden"
         } lg:flex lg:flex-col ${
           isDimmed ? "opacity-30 border-[var(--color-border-subtle)] bg-[var(--color-bg-surface)]"
-          : isPubHoliday ? "opacity-50 border-[var(--color-border-subtle)] bg-[var(--color-bg-surface)]"
+          : dropDisabled ? "opacity-50 border-[var(--color-border-subtle)] bg-[var(--color-bg-surface)]"
           : "border-[var(--color-border-subtle)] bg-[var(--color-bg-surface)]"
         }`}
       >
         {/* Copy-from-another-day control — hidden until hover on desktop, always visible on touch (no hover support) */}
-        {!isPubHoliday && (
+        {!dropDisabled && (
           <button
             type="button"
             onClick={(e) => {
@@ -777,7 +804,7 @@ export function BoardClient({
         )}
 
         {/* Full-day section */}
-        <Droppable droppableId={fdId} type={day} isDropDisabled={isPubHoliday}>
+        <Droppable droppableId={fdId} type={day} isDropDisabled={dropDisabled}>
           {(provided, snapshot) => (
             <div
               ref={provided.innerRef}
@@ -828,7 +855,7 @@ export function BoardClient({
           <Droppable
             droppableId={preId}
             type={`${day}-half`}
-            isDropDisabled={isPubHoliday || draggingDayPart === "after_lunch"}
+            isDropDisabled={dropDisabled || draggingDayPart === "after_lunch"}
           >
             {(provided, snapshot) => {
               return (
@@ -882,7 +909,7 @@ export function BoardClient({
           <Droppable
             droppableId={postId}
             type={`${day}-half`}
-            isDropDisabled={isPubHoliday || draggingDayPart === "pre_lunch"}
+            isDropDisabled={dropDisabled || draggingDayPart === "pre_lunch"}
           >
             {(provided, snapshot) => {
               return (
@@ -1123,10 +1150,11 @@ export function BoardClient({
                 // collapse flag reads — see projectHasAssignments above.
                 const canCollapse = !projectHasAssignments(project.id);
                 const isCollapsed = canCollapse && (collapsedRows ?? new Set()).has(project.id);
+                // No "planned" dimming here: planned sites never reach the
+                // board (services/board.ts only sends ongoing ones).
                 const es = effectiveStatus(project);
-                const isPlanned = es === "planned";
                 return (
-                  <div key={project.id} className={`flex flex-col gap-2 ${isPlanned ? "opacity-50" : ""}`}>
+                  <div key={project.id} className="flex flex-col gap-2">
                     <div className="flex items-center gap-2 py-1">
                       <button
                         type="button"
@@ -1147,8 +1175,11 @@ export function BoardClient({
                       <button
                         type="button"
                         onClick={() => canCollapse && toggleCollapsed(project.id)}
+                        disabled={!canCollapse}
                         title={!canCollapse ? t("cannotCollapse") : undefined}
-                        className="flex min-w-0 items-center gap-1 text-left text-sm font-semibold text-[var(--color-text-primary)] transition-colors hover:text-[var(--color-text-primary)]"
+                        className={`flex min-w-0 items-center gap-1 text-left text-sm font-semibold text-[var(--color-text-primary)] transition-colors ${
+                          canCollapse ? "hover:text-[var(--color-text-secondary)]" : "cursor-default"
+                        }`}
                       >
                         <span className="truncate">{project.name}</span>
                         {project.constructionManagerName && (
@@ -1179,16 +1210,20 @@ export function BoardClient({
                 );
               })}
 
-            {/* On-hold swimlanes — always collapsed, no assignments, rendered before sick/vacation */}
+            {/* On-hold swimlanes — rendered before sick/vacation. Collapsed to a
+                bare header when empty. A row that still holds people (hold set
+                from the admin page or for a later week never clears them) shows
+                its cells read-only, so nobody assigned to it is invisible. */}
             {visibleProjects
               .filter((p) => effectiveStatus(p) === "on_hold")
               .map((project) => {
                 const es = effectiveStatus(project);
+                const occupied = projectHasAssignments(project.id);
                 return (
                   <div key={project.id} className="flex flex-col gap-2">
                     <div className="flex items-center gap-2 py-1">
                       <span className="flex-shrink-0 text-[var(--color-text-muted)]">
-                        <svg className="h-3 w-3 -rotate-90" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2.5}>
+                        <svg className={`h-3 w-3 ${occupied ? "" : "-rotate-90"}`} fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2.5}>
                           <path strokeLinecap="round" strokeLinejoin="round" d="M19 9l-7 7-7-7" />
                         </svg>
                       </span>
@@ -1212,7 +1247,15 @@ export function BoardClient({
                         applying={applyingStatusChange}
                         onTransition={handleStatusTransition}
                       />
+                      {occupied && (
+                        <span className="truncate text-[11px] text-[var(--color-warn-text)]">{t("onHoldStillAssigned")}</span>
+                      )}
                     </div>
+                    {occupied && (
+                      <div className="flex gap-4 items-stretch">
+                        {DAYS.map((day) => renderCell(project.id, day, { readOnly: true }))}
+                      </div>
+                    )}
                   </div>
                 );
               })}

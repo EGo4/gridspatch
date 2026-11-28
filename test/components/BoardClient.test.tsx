@@ -583,3 +583,87 @@ describe("BoardClient — past-week edits", () => {
     expect(boardActions.setAvailability).toHaveBeenCalledWith("e2", pastWeekDates.Monday, "past-week", "vacation", "full_day");
   });
 });
+
+describe("BoardClient — collapse guard for occupied rows", () => {
+  const LS_KEY = "gridspatch:collapsed-rows";
+  const storedCollapsed = () => JSON.parse(localStorage.getItem(LS_KEY) ?? "[]") as string[];
+  const sitePicker = () => document.querySelector(".site-picker") as HTMLElement;
+  const aliceOnP1: Assignment[] = [
+    { employeeId: "e1", projectId: "p1", date: new Date(weekDates.Monday), weekId: "week-1", dayPart: "full_day" },
+  ];
+
+  it("keeps an occupied row open despite a stored collapse flag, with the toggles disabled", () => {
+    localStorage.setItem(LS_KEY, '["p1"]');
+    render(<BoardClient {...baseProps} dbAssignments={aliceOnP1} />);
+
+    expect(projectCell("p1", "Monday")).not.toBeNull();
+    const toggles = document.querySelectorAll('[title="cannotCollapse"]');
+    expect(toggles).toHaveLength(2); // chevron + site name
+    toggles.forEach((el) => expect(el).toBeDisabled());
+  });
+
+  it("drops the stored flag once the row fills, so it stays open after emptying again", async () => {
+    localStorage.setItem(LS_KEY, '["p1"]');
+    const user = userEvent.setup();
+    render(<BoardClient {...baseProps} />);
+    expect(projectCell("p1", "Monday")).toBeNull();
+
+    const monday = poolCell("Monday");
+    await user.click(within(monday).getByText("Alice"));
+    await user.click(within(cardOf(monday, "Alice")).getByTitle("assignToSite"));
+    await user.click(within(sitePicker()).getByText("Site One"));
+
+    const cell = projectCell("p1", "Monday");
+    expect(within(cell).getByText("Alice")).toBeInTheDocument();
+
+    await user.click(within(cell).getByText("Alice"));
+    await user.click(within(cardOf(cell, "Alice")).getByTitle("assignToSite"));
+    await user.click(within(sitePicker()).getByText("backToPool"));
+
+    expect(within(poolCell("Monday")).getByText("Alice")).toBeInTheDocument();
+    expect(projectCell("p1", "Monday")).not.toBeNull();
+    expect(storedCollapsed()).not.toContain("p1");
+  });
+
+  it("an already-occupied row (e.g. filled by a copy) stays open after its last person leaves", async () => {
+    // The old fix only dropped the flag on the site-picker assign path; copy
+    // day/week, per-site copy and split left it stored, so the row snapped
+    // shut the moment it emptied.
+    localStorage.setItem(LS_KEY, '["p1"]');
+    const user = userEvent.setup();
+    render(<BoardClient {...baseProps} dbAssignments={aliceOnP1} />);
+    expect(storedCollapsed()).not.toContain("p1");
+
+    const cell = projectCell("p1", "Monday");
+    await user.click(within(cell).getByText("Alice"));
+    await user.click(within(cardOf(cell, "Alice")).getByTitle("assignToSite"));
+    await user.click(within(sitePicker()).getByText("backToPool"));
+
+    expect(within(poolCell("Monday")).getByText("Alice")).toBeInTheDocument();
+    expect(projectCell("p1", "Monday")).not.toBeNull();
+  });
+
+  it("leaves the pool's own collapse flag alone (its cell ids look like a project named 'pool')", () => {
+    localStorage.setItem(LS_KEY, '["pool"]');
+    render(<BoardClient {...baseProps} />);
+    expect(poolCell("Monday")).toBeNull();
+    expect(storedCollapsed()).toContain("pool");
+  });
+
+  it("shows people still assigned to an on-hold site, read-only, and not in the pool", () => {
+    render(<BoardClient {...baseProps} dbAssignments={aliceOnP1} weekStatusMap={{ p1: "on_hold" }} />);
+
+    const cell = projectCell("p1", "Monday");
+    expect(cell).not.toBeNull();
+    expect(within(cell).getByText("Alice")).toBeInTheDocument();
+    expect(within(poolCell("Monday")).queryByText("Alice")).not.toBeInTheDocument();
+    expect(document.body).toHaveTextContent("onHoldStillAssigned");
+  });
+
+  it("keeps an empty on-hold site as a bare header", () => {
+    render(<BoardClient {...baseProps} weekStatusMap={{ p1: "on_hold" }} />);
+    expect(projectCell("p1", "Monday")).toBeNull();
+    expect(document.body).not.toHaveTextContent("onHoldStillAssigned");
+    expect(within(poolCell("Monday")).getByText("Alice")).toBeInTheDocument();
+  });
+});

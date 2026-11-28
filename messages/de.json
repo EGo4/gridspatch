@@ -301,7 +301,8 @@
     "markAsSchool": "Als in der Schule markieren",
     "commentsCount": "{count, plural, one {# Kommentar} other {# Kommentare}}",
     "copyAssignmentsFrom": "Zuweisungen von {week} kopieren",
-    "loading": "Board wird geladen…"
+    "loading": "Board wird geladen…",
+    "onHoldStillAssigned": "Noch Mitarbeiter eingeplant – auf eine aktive Baustelle verschieben"
   },
   "Audit": {
     "title": "Änderungsprotokoll",

@@ -301,7 +301,8 @@
     "markAsSchool": "Mark as at school",
     "commentsCount": "{count, plural, one {# comment} other {# comments}}",
     "copyAssignmentsFrom": "Copy assignments from {week}",
-    "loading": "Loading board…"
+    "loading": "Loading board…",
+    "onHoldStillAssigned": "Still has people assigned — move them to an active site"
   },
   "Audit": {
     "title": "Audit Log",
