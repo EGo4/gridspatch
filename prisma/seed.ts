@@ -44,7 +44,7 @@ async function main() {
     data: [
       { name: "Baustelle Nord-Tunnel" },
       { name: "Baustelle West-Zentrum" },
-      { name: "Projekt SÃ¼d-BrÃ¼cke" },
+      { name: "Projekt Süd-Brücke" },
     ],
     skipDuplicates: true,
   });
@@ -52,7 +52,7 @@ async function main() {
   await prisma.employee.createMany({
     data: [
       {
-        name: "Max MÃ¼ller",
+        name: "Max Müller",
         initials: "MM",
         img: "https://i.pravatar.cc/150?u=m1",
         role: "Vorarbeiter",
