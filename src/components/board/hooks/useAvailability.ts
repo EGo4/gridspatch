@@ -29,7 +29,6 @@ type UseAvailabilityArgs = {
   enqueue: (label: string, run: () => Promise<unknown>) => void;
   confirmPastEdit: (action: () => void | Promise<void>) => void;
   setAssignmentsState: React.Dispatch<React.SetStateAction<Record<string, EmployeeEntry[]>>>;
-  setOpenCardId: React.Dispatch<React.SetStateAction<string | null>>;
 };
 
 export function useAvailability({
@@ -39,7 +38,6 @@ export function useAvailability({
   enqueue,
   confirmPastEdit,
   setAssignmentsState,
-  setOpenCardId,
 }: UseAvailabilityArgs) {
   const [availability, setAvailability] = useState<Record<string, AvailabilityStatus>>({});
 
@@ -114,7 +112,6 @@ export function useAvailability({
         return next;
       });
 
-      setOpenCardId(null);
       const dateIso = weekDates[day as DayName];
       if (dateIso) {
         enqueue("persistAvailability", () => persistAvailability(employeeId, dateIso, weekId, status, dayPart));

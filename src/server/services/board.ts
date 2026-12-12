@@ -7,8 +7,9 @@ import {
   toDateIso,
   toDateParam,
 } from "../../lib/week.ts";
-import type { Assignment, Availability, Employee, Project, ProjectStatus } from "../../types/index.ts";
+import type { Assignment, Availability, DayPart, Employee, Project, ProjectStatus } from "../../types/index.ts";
 import { getSuperStatus } from "../../types/index.ts";
+import { commentCountKey } from "../../lib/noteKeys.ts";
 
 type WeekRecord = {
   id: string;
@@ -23,10 +24,10 @@ export type BoardDb = {
   };
   employeeDayComment: {
     groupBy: (args: {
-      by: ["employeeId", "date"];
+      by: ["employeeId", "date", "dayPart"];
       where: { date: { gte: Date; lte: Date } };
       _count: { _all: true };
-    }) => Promise<Array<{ employeeId: string; date: Date; _count: { _all: number } }>>;
+    }) => Promise<Array<{ employeeId: string; date: Date; dayPart: DayPart | null; _count: { _all: number } }>>;
   };
   availability: {
     findMany: (args: { where: { weekId: string } }) => Promise<Availability[]>;
@@ -113,17 +114,18 @@ export const getBoardPageData = async (database: BoardDb, requestedWeekParam?: s
     database.projectStatusTransition.findMany({ orderBy: { weekStartDate: "asc" } }),
     database.holiday.findMany({ where: { date: { gte: weekStart, lte: weekEnd } } }),
     database.employeeDayComment.groupBy({
-      by: ["employeeId", "date"],
+      by: ["employeeId", "date", "dayPart"],
       where: { date: { gte: weekStart, lte: weekEnd } },
       _count: { _all: true },
     }),
   ]);
 
-  // Keyed by `${employeeId}::${dateIso}` — cheap presence/count check per card,
-  // full comment text is only fetched on demand when a popover is opened.
+  // Keyed by commentCountKey (`${employeeId}::${dateIso}::${scope}`, scope
+  // "full_day" for whole-day notes) — cheap presence/count check per chip,
+  // full comment text is only fetched on demand when the notes view opens.
   const commentCounts: Record<string, number> = {};
   for (const group of commentGroups) {
-    commentCounts[`${group.employeeId}::${toDateIso(group.date)}`] = group._count._all;
+    commentCounts[commentCountKey(group.employeeId, toDateIso(group.date), group.dayPart ?? "full_day")] = group._count._all;
   }
 
   const employees: Employee[] = rawEmployees.filter((emp) => {

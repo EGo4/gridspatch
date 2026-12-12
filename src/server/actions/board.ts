@@ -80,6 +80,26 @@ export async function clearAvailability(employeeId: string, dateIso: string, day
   return mutations.clearAvailability(db, employeeId, dateIso, dayPart);
 }
 
+const zEmployeeDayState = z.object({
+  assignments: z.array(z.object({ dayPart: zDayPart, projectId: zId })).max(3),
+  absences: z.array(z.object({ dayPart: zDayPart, status: zAvailabilityStatus })).max(3),
+});
+
+/** Undo: replace one employee's whole day with an earlier state. */
+export async function restoreEmployeeDay(
+  employeeId: string,
+  dateIso: string,
+  weekId: string,
+  state: mutations.EmployeeDayState,
+) {
+  await requireSession();
+  employeeId = zId.parse(employeeId);
+  dateIso = zDateIso.parse(dateIso);
+  weekId = zId.parse(weekId);
+  state = zEmployeeDayState.parse(state);
+  return mutations.restoreEmployeeDay(db, employeeId, dateIso, weekId, state);
+}
+
 export async function copyWeekAssignments(
   sourceWeekId: string,
   targetWeekId: string,

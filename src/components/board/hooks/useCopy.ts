@@ -32,7 +32,6 @@ type UseCopyArgs = {
   availability: Record<string, AvailabilityStatus>;
   enqueue: (label: string, run: () => Promise<unknown>) => void;
   confirmPastEdit: (action: () => void | Promise<void>) => void;
-  setSideMenuOpen: React.Dispatch<React.SetStateAction<boolean>>;
 };
 
 export function useCopy({
@@ -47,7 +46,6 @@ export function useCopy({
   availability,
   enqueue,
   confirmPastEdit,
-  setSideMenuOpen,
 }: UseCopyArgs) {
   const router = useRouter();
 
@@ -194,7 +192,6 @@ export function useCopy({
     if (!previousWeek) return;
     confirmPastEdit(() => {
       setCopyWeekModalOpen(false);
-      setSideMenuOpen(false);
       const { id: sourceWeekId, startDateIso: sourceStartIso } = previousWeek;
       const { id: targetWeekId, startDateIso: targetStartIso } = selectedWeek;
       enqueue("copyWeekAssignments", () =>

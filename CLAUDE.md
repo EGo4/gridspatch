@@ -51,13 +51,15 @@ src/
       upload/                # employee/user image upload (POST, writes to data/uploads/)
       files/                 # employee/user image serving (GET, authenticated, from data/uploads/)
   components/
-    board/BoardClient.tsx    # drag-and-drop board composition + orchestration (~1.5k lines)
+    board/BoardClient.tsx    # board state, every mutation, undo, DnD end; provides BoardContext
+    board/layout/            # the board's UI, reading everything through BoardContext (boardApi.ts):
+                             #   Toolbar, AvailablePanel, SitesGrid, PeopleGrid, DayHeader,
+                             #   BoardPopover (all click menus + notes), CommandPalette (Ctrl+K),
+                             #   PhoneBoard (< 640px layout), parts (avatar, icons)
     board/hooks/             # useHolidays, useAvailability, useCopy, useBoardState — see below
-    board/modals/            # one component per dialog/confirmation (comments, site picker,
-                             #   copy day/week, filter, hold/complete/past-week confirmations)
-    board/StatusChip.tsx     # status pill + transition popover (shared by two swimlane types)
-    board/DayHeaderCell.tsx  # per-day header cell: label, holiday badge, copy/holiday popovers
-    board/EmployeeCard.tsx   # card + fly-out action buttons
+    board/modals/            # one component per dialog/confirmation (copy day/week, site-day copy,
+                             #   filter, hold/complete/past-week confirmations)
+    board/boardModel.ts      # read-only views over the state maps: slots, day stats, undo diffs (pure, tested)
     board/boardIds.ts        # droppable/draggable id encode + parse (pure, tested)
     board/mutationQueue.ts   # optimistic mutation queue with retry/backoff
     Sidebar.tsx, Logo.tsx, icons.tsx
@@ -72,6 +74,7 @@ src/
                              #   imageUpload.ts (MIME/magic-byte validation, upload storage)
   middleware.ts              # session gate for all non-public routes
   styles/globals.css         # theme CSS variables
+  styles/board.css           # board layout styles (plain CSS, theme variables only; imported by globals.css)
   types/index.ts             # shared domain types + project status rules
   env.js                     # validated env vars (@t3-oss/env-nextjs)
 messages/en.json, messages/de.json   # all UI strings
@@ -94,7 +97,7 @@ Domain:
 - **Week**: startDate (unique), endDate, isCurrent
 - **Assignment**: unique `[employeeId, date, dayPart]`, plus weekId and optional projectId
 - **Availability**: unique `[employeeId, date]`, status `sick | vacation` — absence removes that day's assignments
-- **EmployeeDayComment**: per employee/date notes with author
+- **EmployeeDayComment**: per employee/date notes with author; `dayPart` null = whole day, `pre_lunch`/`after_lunch` = that half only
 - **Holiday**: unique date, `public_holiday | company_holiday`
 - **CompanySettings**: singleton row (id `"singleton"`), `hoursPerDay`
 - **UserPreference**: accentColor, amColor, pmColor, uiScale, theme, locale
@@ -130,6 +133,10 @@ Guards in [roles.ts](src/server/better-auth/roles.ts): `requireAdminPage()` and 
 
 **Board mutations are optimistic and queued.** `BoardClient` updates local state first, then `enqueue("label", () => serverAction(...))` through [mutationQueue.ts](src/components/board/mutationQueue.ts), which retries with backoff. Do not call board server actions directly from UI handlers. The state-rebuild effect deliberately skips while mutations are in flight (`syncPendingRef`) so optimistic state is not clobbered by stale server props.
 
+**Every board edit goes through `edit()` in BoardClient, and the layout only calls `ops`.** `edit(run)` does three things the hooks alone don't: (1) one past-week confirmation for the whole edit — inside it `batchRef` is set, so the hooks' own `confirmPastEdit` calls pass straight through (a whole-week absence is five `markAvailability` calls but one question); (2) an undo snapshot of `assignmentsState` + `availability` taken before it runs; (3) the toast. Undo restores both maps and sends `restoreEmployeeDay` (server: replace that employee's whole day with the snapshot's rows) for exactly the employee-days `changedEmployeeDays` reports — so it doesn't need an inverse per action type. History is cleared when the week or the server data changes (holiday, copy, status change refresh the props), since snapshots only describe the data they were taken from. A new edit path that bypasses `edit()` won't be undoable and will ask the past-week question once per sub-mutation. Two invariants `placeEntry` keeps: a half placed next to the same person's other half on the same site becomes one full day (`mergeDay`), and a free person is placed from their pool card (`poolFullDayId` / `poolHalfDayId`), not from a site cell.
+
+**Board layouts.** ≥ 1024px: toolbar · docked Available panel · grid with sticky header row and site column. 640–1023px: the same with Available as a drawer. < 640px: `PhoneBoard`, one fixed layout (day strip, Sites / People / Available tabs, menus as bottom sheets, no drag-and-drop) — `useIsPhone()` switches the whole tree, not CSS. View preferences (density, grouping, fold empty, pinned sites, Sites/People) are per device in localStorage, not per user.
+
 **Board cell ids.** All in [boardIds.ts](src/components/board/boardIds.ts): droppable ids are built by `fullDayDroppableId(projectId, day)` / `preLunchDroppableId` / `afterLunchDroppableId` / `poolFullDayId(day)`, and parsed back with `getProjectIdFromDroppableId` / `getDayPartFromDroppableId`. Never hand-assemble these strings. That module imports by relative path (not the `~/` alias) so the tests can load it under `node --experimental-strip-types`.
 
 **Past-week edits** go through `confirmPastEdit(...)`, which asks the user before mutating a week that has already passed.
@@ -138,7 +145,9 @@ Guards in [roles.ts](src/server/better-auth/roles.ts): `requireAdminPage()` and 
 
 - `@hello-pangea/dnd` renders its drag attributes as `data-rfd-*` (its own fork prefix), not `data-rbd-*` — query droppables/draggables in tests via `[data-rfd-droppable-id="..."]` / `[data-rfd-draggable-id="..."]`.
 - Vitest has no Jest-style auto-registration for React Testing Library's cleanup; without `afterEach(cleanup)` in `setup.ts`, every `render()` in a file leaves its tree in `document.body` and a later `document.querySelector` in the same file can silently match a *previous* test's stale, empty element instead of the current render's.
-- CSS classes that hide inactive days (`hidden`, `lg:flex`) do nothing in jsdom — no stylesheet is loaded — so every day column and every unassigned employee's pool card across all five days are simultaneously present in the DOM. Scope queries to one day/cell's container (via its `data-rfd-droppable-id`) rather than querying by employee name alone.
+- A person's name appears in several places at once (chip, Available panel, People view), so scope queries to one container: a cell via its `data-rfd-droppable-id`, a row via `data-row`, the open menu via `.gb-pop`.
+- Empty sites are folded away by default ("Fold empty sites"), so their cells aren't in the DOM. The board tests set `localStorage["gridspatch:board-fold-empty"] = "0"` in `beforeEach`; keep that if a test needs an empty site's cell.
+- jsdom has no `matchMedia` (the board then renders the desktop layout) and no `scrollIntoView` (the board calls it optionally). The phone-layout test defines `window.matchMedia` itself and deletes it afterwards.
 - On Windows, run Vitest from a cwd whose drive letter is **uppercase** (`C:...`). From a lowercase `c:...` cwd (how VS Code terminals and some tools open), `vitest` gets loaded as two module instances and *every* file fails with "Vitest failed to find the current suite" at the first top-level `afterEach` — even a trivial probe test. Pre-existing, not caused by any test or config here; `cd /c/...` in Git Bash or `Set-Location C:...` fixes it.
 - Fixture weeks must resolve to a date **after** the real system clock, not just after some fictional "today" — `confirmPastEdit()` compares `selectedWeek.startDateIso` against `getCurrentWeekStart()`, which calls real `new Date()`. A fixture dated in the actual past silently routes every mutation through the past-week confirmation modal instead of running it, and the test just sees nothing happen.
 

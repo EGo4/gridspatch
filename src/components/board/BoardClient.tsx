@@ -1,32 +1,66 @@
 "use client";
 
-import React, { useEffect, useMemo, useRef, useState, useTransition } from "react";
-import Link from "next/link";
+// src/components/board/BoardClient.tsx
+//
+// The weekly board. Owns the board state and every mutation; the layout
+// lives in ./layout and reads/calls everything through BoardContext.
+//
+// State is the same two maps as before — assignmentsState (keyed by droppable
+// cell id, see boardIds.ts) and availability (see availabilityKey.ts) —
+// mutated by the existing hooks (useBoardState, useAvailability, useHolidays,
+// useCopy), so the optimistic-queue and rebuild guarantees are unchanged.
+// What's new on top:
+//
+// - compound edits ("PM elsewhere", whole-week absence, place a selection on
+//   a day or the whole week) run as one batch under a single past-week
+//   confirmation (batchRef), and
+// - every board edit is undoable: before each edit the two maps are
+//   snapshotted; undo restores them locally and sends restoreEmployeeDay for
+//   exactly the employee-days that differ (boardModel.changedEmployeeDays).
+//
+// Layouts: ≥ 640px the grid (Sites / People view + Available panel), below
+// that the fixed phone layout (layout/PhoneBoard.tsx).
+
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { useRouter } from "next/navigation";
 import { useLocale, useTranslations } from "next-intl";
-import { DragDropContext, Droppable } from "@hello-pangea/dnd";
-import type { DragStart } from "@hello-pangea/dnd";
+import { DragDropContext, type DragStart, type DropResult } from "@hello-pangea/dnd";
 
-import { EmployeeCard } from "./EmployeeCard";
-import { StatusChip } from "./StatusChip";
-import { DayHeaderCell } from "./DayHeaderCell";
+import { Sidebar } from "~/components/Sidebar";
+import { DAYS, type DayName } from "~/lib/constants";
+import { getCurrentWeekStart, getWeekDateMap, toDateParam } from "~/lib/week";
+import { commentCountKey } from "~/lib/noteKeys";
+import type { Assignment, Availability, BoardWeek, DayPart, Employee, Holiday, Project, ProjectStatus } from "~/types";
+import { getSuperStatus } from "~/types";
+import { clearProjectAssignmentsForWeek, restoreEmployeeDay } from "~/server/actions/board";
+import { setSiteTransition } from "~/server/actions/sites";
+import { reportClientError } from "~/server/actions/errors";
+
 import {
-  getDraggableId,
-  fullDayDroppableId,
-  preLunchDroppableId,
   afterLunchDroppableId,
+  fullDayDroppableId,
+  getDayFromDroppableId,
+  getProjectIdFromDroppableId,
+  parseFromDraggableId,
   poolFullDayId,
   poolHalfDayId,
+  preLunchDroppableId,
 } from "./boardIds";
-import { SyringeIcon, PalmTreeIcon, GraduationCapIcon, FilterIcon, CopyIcon } from "~/components/icons";
-import { Sidebar } from "~/components/Sidebar";
-import { clearProjectAssignmentsForWeek } from "~/server/actions/board";
+import {
+  changedEmployeeDays,
+  dayStats,
+  deriveSlots,
+  EMPTY_VIEW,
+  indexDayViews,
+  indexEmployeeDays,
+  type AvailabilityState,
+} from "./boardModel";
+import { useMutationQueue } from "./mutationQueue";
 import { useHolidays } from "./hooks/useHolidays";
 import { useAvailability } from "./hooks/useAvailability";
 import { useCopy } from "./hooks/useCopy";
 import { useBoardState } from "./hooks/useBoardState";
-import { SitePickerPopover } from "./modals/SitePickerPopover";
-import { CommentsDialog } from "./modals/CommentsDialog";
+import type { AvailabilityStatus, EmployeeEntry } from "./types";
 import { CopyWeekModal } from "./modals/CopyWeekModal";
 import { SiteCopyDialog } from "./modals/SiteCopyDialog";
 import { SiteDayCopyPopover } from "./modals/SiteDayCopyPopover";
@@ -34,23 +68,24 @@ import { FilterModal } from "./modals/FilterModal";
 import { HoldConfirmModal } from "./modals/HoldConfirmModal";
 import { CompleteConfirmModal } from "./modals/CompleteConfirmModal";
 import { PastWeekModal } from "./modals/PastWeekModal";
-import { DAYS } from "~/lib/constants";
 import {
-  getCurrentWeekStart,
-  getNextWeekParam,
-  getPreviousWeekParam,
-  getWeekDateMap,
-  toDateParam,
-} from "~/lib/week";
-import type { Assignment, Availability, BoardWeek, DayPart, Employee, Holiday, Project, ProjectStatus } from "~/types";
-import { getSuperStatus } from "~/types";
-import { parseAvailabilityKey } from "./availabilityKey";
-import { setSiteTransition } from "~/server/actions/sites";
-import { saveThemePreference } from "~/server/actions/preferences";
-import { reportClientError } from "~/server/actions/errors";
-import { listComments, addComment, deleteComment, type EmployeeDayCommentDto } from "~/server/actions/comments";
-import { useMutationQueue } from "./mutationQueue";
-import type { AvailabilityStatus, EmployeeEntry, SitePickerTarget } from "./types";
+  BoardContext,
+  shortName,
+  type BoardApi,
+  type BoardOps,
+  type BoardView,
+  type ChipRef,
+  type Density,
+  type PeopleFilter,
+  type PopState,
+} from "./layout/boardApi";
+import { Toolbar } from "./layout/Toolbar";
+import { AvailablePanel, freeEntries } from "./layout/AvailablePanel";
+import { SitesGrid } from "./layout/SitesGrid";
+import { PeopleGrid } from "./layout/PeopleGrid";
+import { BoardPopover } from "./layout/BoardPopover";
+import { CommandPalette, type JumpTarget } from "./layout/CommandPalette";
+import { PhoneBoard, type PhoneTab } from "./layout/PhoneBoard";
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 
@@ -60,7 +95,7 @@ interface BoardClientProps {
   dbAssignments: Assignment[];
   dbAvailability: Availability[];
   dbHolidays: Holiday[];
-  /** Comment count per employee/day, keyed by `${employeeId}::${dateIso}` — full text is fetched on demand. */
+  /** Note counts keyed by commentCountKey — full text is fetched on demand. */
   dbCommentCounts: Record<string, number>;
   weekStatusMap: Record<string, string>;
   selectedWeek: BoardWeek;
@@ -71,11 +106,58 @@ interface BoardClientProps {
   projectYears: Record<string, number[]>;
 }
 
-// ── Constants ─────────────────────────────────────────────────────────────────
+// ── Persistence keys (per device) ────────────────────────────────────────────
 
-const COLLAPSED_LS_KEY  = "gridspatch:collapsed-rows";
+const FILTER_MANAGER_KEY = "gridspatch:filter-manager";
+const FILTER_YEAR_KEY = "gridspatch:filter-year";
+const PAST_WEEK_MUTE_KEY = "gridspatch:past-week-mute-until";
+const PINNED_KEY = "gridspatch:pinned-sites";
+const DENSITY_KEY = "gridspatch:board-density";
+const GROUP_KEY = "gridspatch:board-group-by-manager";
+const FOLD_KEY = "gridspatch:board-fold-empty";
+const VIEW_KEY = "gridspatch:board-view";
+const HISTORY_LIMIT = 50;
 
-/** True when any of a project row's 15 cells (5 days × full/AM/PM) holds someone. */
+function readStored<T>(key: string, fallback: T, parse: (raw: string) => T | undefined): T {
+  if (typeof window === "undefined") return fallback;
+  try {
+    const raw = window.localStorage.getItem(key);
+    if (raw === null) return fallback;
+    return parse(raw) ?? fallback;
+  } catch {
+    return fallback;
+  }
+}
+function writeStored(key: string, value: string | null) {
+  try {
+    if (value === null) window.localStorage.removeItem(key);
+    else window.localStorage.setItem(key, value);
+  } catch { /* storage full or blocked — these are conveniences only */ }
+}
+
+const PHONE_QUERY = "(max-width: 639px)";
+function useIsPhone() {
+  // matchMedia is missing in some non-browser environments (jsdom) — treat that as "not a phone".
+  const hasMq = () => typeof window !== "undefined" && typeof window.matchMedia === "function";
+  return useSyncExternalStore(
+    (cb) => {
+      if (!hasMq()) return () => undefined;
+      const mq = window.matchMedia(PHONE_QUERY);
+      mq.addEventListener("change", cb);
+      return () => mq.removeEventListener("change", cb);
+    },
+    () => hasMq() && window.matchMedia(PHONE_QUERY).matches,
+    () => false,
+  );
+}
+
+const cellOf = (projectId: string, day: string, part: DayPart) =>
+  part === "pre_lunch" ? preLunchDroppableId(projectId, day)
+  : part === "after_lunch" ? afterLunchDroppableId(projectId, day)
+  : fullDayDroppableId(projectId, day);
+const poolCellOf = (day: string, part: DayPart) => (part === "full_day" ? poolFullDayId(day) : poolHalfDayId(day));
+const otherHalf = (part: DayPart): DayPart => (part === "pre_lunch" ? "after_lunch" : "pre_lunch");
+
 const rowHasAssignments = (state: Record<string, EmployeeEntry[]>, projectId: string) =>
   DAYS.some(
     (day) =>
@@ -83,75 +165,9 @@ const rowHasAssignments = (state: Record<string, EmployeeEntry[]>, projectId: st
       (state[preLunchDroppableId(projectId, day)]?.length ?? 0) > 0 ||
       (state[afterLunchDroppableId(projectId, day)]?.length ?? 0) > 0,
   );
-const FILTER_MANAGER_KEY = "gridspatch:filter-manager";
-const FILTER_YEAR_KEY = "gridspatch:filter-year";
-const PAST_WEEK_MUTE_KEY = "gridspatch:past-week-mute-until";
-const POOL_HEIGHT_LS_KEY = "gridspatch:pool-height";
-const POOL_DEFAULT_HEIGHT = 200;
-const POOL_MIN_HEIGHT = 60;
-const POOL_MAX_HEIGHT = 600;
 
-// ── z-index ladder ────────────────────────────────────────────────────────────
-// Everything under <main> shares one stacking context (nothing sets isolation/
-// contain between them), so plain z-index order decides paint order while
-// scrolling. Keep this ladder in mind before adding another z- class here or
-// in EmployeeCard/StatusChip/DayHeaderCell:
-//   z-20        per-cell copy button, mobile day-selector dropdown
-//   z-[25]      open-card fly-out wrapper (EmployeeCard's `card-open`)
-//   z-30        status-transition popover (StatusChip)
-//   z-[35]      sticky day-header row (DayHeaderCell's own popovers inherit it)
-//   z-40 / z-50 modal backdrops/panels (every modals/* component), desktop
-//               week dropdown, site picker & site-day-copy popovers (z-[100])
-//   z-[95]      sync status badge
-//   5000        @hello-pangea/dnd's dragged clone (inline style, library-owned)
-// Do not reach for isolation/contain/overflow on main or a row/cell to solve a
-// stacking bug instead — it traps the dnd drag clone (position: fixed,
-// z-index: 5000) inside that context, so a dragged card renders behind later
-// rows/the pool instead of above them mid-drag.
-
-// ── Theme toggle ──────────────────────────────────────────────────────────────
-
-function ThemeToggle() {
-  const t = useTranslations("Board");
-  const router = useRouter();
-  const [, startTransition] = useTransition();
-  const [theme, setTheme] = useState<"dark" | "light">("dark");
-
-  useEffect(() => {
-    setTheme((document.documentElement.getAttribute("data-theme") ?? "dark") as "dark" | "light");
-  }, []);
-
-  const toggle = async () => {
-    const next = theme === "dark" ? "light" : "dark";
-    setTheme(next);
-    document.documentElement.setAttribute("data-theme", next);
-    await saveThemePreference(next);
-    startTransition(() => router.refresh());
-  };
-
-  return (
-    <button
-      type="button"
-      onClick={() => void toggle()}
-      title={theme === "dark" ? t("switchToLight") : t("switchToDark")}
-      className="flex h-8 w-8 items-center justify-center rounded-lg text-[var(--color-text-muted)] transition-colors hover:bg-[var(--color-bg-surface)] hover:text-[var(--color-text-primary)]"
-    >
-      {theme === "dark" ? (
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-          <circle cx="12" cy="12" r="5"/>
-          <line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/>
-          <line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/>
-          <line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/>
-          <line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/>
-        </svg>
-      ) : (
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-          <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>
-        </svg>
-      )}
-    </button>
-  );
-}
+type Snapshot = { state: Record<string, EmployeeEntry[]>; availability: AvailabilityState };
+type Toast = { id: number; message: string; undo: boolean };
 
 // ── Component ─────────────────────────────────────────────────────────────────
 
@@ -171,36 +187,114 @@ export function BoardClient({
   const router = useRouter();
   const t = useTranslations("Board");
   const locale = useLocale();
-  const [navSidebarOpen, setNavSidebarOpen] = useState(false);
+  const isPhone = useIsPhone();
+
+  const [navOpen, setNavOpen] = useState(false);
   const [assignmentsState, setAssignmentsState] = useState<Record<string, EmployeeEntry[]>>({});
-  const [activeDay, setActiveDay] = useState("Monday");
-  const [weekDropdownOpen, setWeekDropdownOpen] = useState(false);
-  const [dayDropdownOpen, setDayDropdownOpen] = useState(false);
-  const [openCardId, setOpenCardId] = useState<string | null>(null);
   const [commentCounts, setCommentCounts] = useState<Record<string, number>>({});
-  const [commentsFor, setCommentsFor] = useState<{ employeeId: string; day: string } | null>(null);
-  const [commentsList, setCommentsList] = useState<EmployeeDayCommentDto[] | null>(null);
-  const [commentDraft, setCommentDraft] = useState("");
-  const [commentSaving, setCommentSaving] = useState(false);
-  const [commentError, setCommentError] = useState(false);
-  const [collapsedRows, setCollapsedRows] = useState<Set<string> | null>(null);
-  const [sitePickerFor, setSitePickerFor] = useState<SitePickerTarget | null>(null);
+
+  const weekDates = getWeekDateMap(selectedWeek.startDateIso);
+  const todayInWeek = (): DayName => {
+    const today = toDateParam(new Date());
+    return DAYS.find((d) => toDateParam(weekDates[d]) === today) ?? "Monday";
+  };
+  const [selectedDay, setSelectedDay] = useState<DayName>(todayInWeek);
+  useEffect(() => { setSelectedDay(todayInWeek()); }, [selectedWeek.startDateIso]); // eslint-disable-line react-hooks/exhaustive-deps -- reset the day only when the week changes
+
+  // View preferences, per device.
+  const [view, setViewState] = useState<BoardView>(() => readStored(VIEW_KEY, "sites", (r) => (r === "people" ? "people" : r === "sites" ? "sites" : undefined)));
+  const [density, setDensityState] = useState<Density>(() => readStored(DENSITY_KEY, "compact", (r) => (["roomy", "compact", "counts"].includes(r) ? (r as Density) : undefined)));
+  const [groupByManager, setGroupByManagerState] = useState(() => readStored(GROUP_KEY, false, (r) => r === "1"));
+  const [foldEmpty, setFoldEmptyState] = useState(() => readStored(FOLD_KEY, true, (r) => r === "1"));
+  const [pinned, setPinned] = useState<Set<string>>(() => readStored(PINNED_KEY, new Set<string>(), (r) => {
+    try { return new Set(JSON.parse(r) as string[]); } catch { return undefined; }
+  }));
+  const setView = (v: BoardView) => { setViewState(v); writeStored(VIEW_KEY, v); setSelection(new Set()); };
+  const setDensity = (d: Density) => { setDensityState(d); writeStored(DENSITY_KEY, d); };
+  const setGroupByManager = (on: boolean) => { setGroupByManagerState(on); writeStored(GROUP_KEY, on ? "1" : "0"); };
+  const setFoldEmpty = (on: boolean) => { setFoldEmptyState(on); writeStored(FOLD_KEY, on ? "1" : "0"); };
+  const togglePin = (id: string) => setPinned((prev) => {
+    const next = new Set(prev);
+    if (next.has(id)) next.delete(id); else next.add(id);
+    writeStored(PINNED_KEY, JSON.stringify([...next]));
+    return next;
+  });
+
+  const [expandedGroups, setExpandedGroups] = useState<Set<string>>(new Set());
+  const toggleGroup = (key: string) => setExpandedGroups((prev) => {
+    const next = new Set(prev);
+    if (next.has(key)) next.delete(key); else next.add(key);
+    return next;
+  });
+  const [peopleFilter, setPeopleFilter] = useState<PeopleFilter>("all");
+  const [selection, setSelection] = useState<Set<string>>(new Set());
+  const [wholeWeek, setWholeWeek] = useState(false);
+  const [poolOpen, setPoolOpen] = useState(false);
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [phoneTab, setPhoneTab] = useState<PhoneTab>("sites");
+  const [pop, setPop] = useState<PopState | null>(null);
+  const [popAnchor, setPopAnchor] = useState<DOMRect | null>(null);
+  const [toast, setToast] = useState<Toast | null>(null);
+
+  const openPop = useCallback((next: PopState, anchor: Element | DOMRect | null) => {
+    setPop(next);
+    setPopAnchor(anchor instanceof Element ? anchor.getBoundingClientRect() : anchor);
+  }, []);
+  const closePop = useCallback(() => setPop(null), []);
+
+  const toastSeq = useRef(0);
+  const showToast = (message: string, undo: boolean) => setToast({ id: ++toastSeq.current, message, undo });
+  useEffect(() => {
+    if (!toast) return;
+    const timer = setTimeout(() => setToast(null), 5200);
+    return () => clearTimeout(timer);
+  }, [toast]);
+
+  // ── Filter (site manager / year) ─────────────────────────────────────────
   const [filterManagerId, setFilterManagerId] = useState<string | null>(null);
   const [filterYear, setFilterYear] = useState<number | null>(null);
-  const [sideMenuOpen, setSideMenuOpen] = useState(false);
   const [filterModalOpen, setFilterModalOpen] = useState(false);
   const [pendingManagerId, setPendingManagerId] = useState<string | null>(null);
   const [pendingYear, setPendingYear] = useState<number | null>(null);
-  const poolOverlayRef = useRef<HTMLDivElement>(null);
-  const poolHeightRef = useRef(POOL_DEFAULT_HEIGHT);
-  const [statusPopoverProjectId, setStatusPopoverProjectId] = useState<string | null>(null);
-  const [completingTransition, setCompletingTransition] = useState<{
-    projectId: string; status: ProjectStatus; assignmentCount: number;
-  } | null>(null);
-  const [holdingTransition, setHoldingTransition] = useState<{
-    projectId: string; assignmentCount: number;
-  } | null>(null);
-  const [applyingStatusChange, setApplyingStatusChange] = useState(false);
+  useEffect(() => {
+    const m = readStored<string | null>(FILTER_MANAGER_KEY, null, (r) => r);
+    const y = readStored<number | null>(FILTER_YEAR_KEY, null, (r) => (Number.isNaN(Number(r)) ? undefined : Number(r)));
+    setFilterManagerId(m);
+    setFilterYear(y);
+  }, []);
+  const applyFilter = (managerId: string | null, year: number | null) => {
+    setFilterManagerId(managerId);
+    setFilterYear(year);
+    writeStored(FILTER_MANAGER_KEY, managerId);
+    writeStored(FILTER_YEAR_KEY, year === null ? null : String(year));
+  };
+  useEffect(() => {
+    if (!filterModalOpen) return;
+    setPendingManagerId(filterManagerId);
+    setPendingYear(filterYear);
+    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") setFilterModalOpen(false); };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, [filterModalOpen]); // eslint-disable-line react-hooks/exhaustive-deps -- seed the pending selection once per open
+
+  const managersWithSites = useMemo(() => {
+    const seen = new Map<string, string>();
+    for (const p of dbProjects) {
+      if (p.constructionManagerId && p.constructionManagerName && !seen.has(p.constructionManagerId)) {
+        seen.set(p.constructionManagerId, p.constructionManagerName);
+      }
+    }
+    return [...seen.entries()].map(([id, name]) => ({ id, name }));
+  }, [dbProjects]);
+  const activeManagerName = filterManagerId ? (managersWithSites.find((m) => m.id === filterManagerId)?.name ?? null) : null;
+  const filterLabel = activeManagerName && filterYear !== null
+    ? `${activeManagerName} · ${filterYear}`
+    : (activeManagerName ?? (filterYear !== null ? String(filterYear) : null));
+  const visibleProjects = dbProjects.filter((p) => {
+    if (filterManagerId && p.constructionManagerId !== filterManagerId) return false;
+    if (filterYear !== null && !(projectYears[p.id] ?? []).includes(filterYear)) return false;
+    return true;
+  });
 
   // ── Mutation queue — serial, retrying, never blocks or resets the UI ──────
   const reportQueueError = (label: string, err: unknown, attempt: number) => {
@@ -224,8 +318,6 @@ export function BoardClient({
   syncPendingRef.current = syncPending;
   const skippedRebuildRef = useRef(false);
 
-  // Brief "Saved" flash once the queue drains back to empty; if fresh server
-  // props arrived while edits were in flight, pull them in now via refresh.
   const [justSaved, setJustSaved] = useState(false);
   const wasPendingRef = useRef(false);
   useEffect(() => {
@@ -237,54 +329,43 @@ export function BoardClient({
         router.refresh();
       }
       setJustSaved(true);
-      const t = setTimeout(() => setJustSaved(false), 2000);
-      return () => clearTimeout(t);
+      const timer = setTimeout(() => setJustSaved(false), 2000);
+      return () => clearTimeout(timer);
     }
   }, [syncPending, router]);
 
+  // ── Past-week confirmation ────────────────────────────────────────────────
   const isPastWeek = selectedWeek.startDateIso < toDateParam(getCurrentWeekStart());
-  const [mutedUntil, setMutedUntil] = useState<number>(() =>
-    typeof window !== "undefined" ? Number(localStorage.getItem(PAST_WEEK_MUTE_KEY) ?? 0) : 0,
-  );
+  const [mutedUntil, setMutedUntil] = useState<number>(() => readStored(PAST_WEEK_MUTE_KEY, 0, (r) => Number(r) || 0));
   const isMuted = mutedUntil > Date.now();
-  const muteWarning = () => {
-    const until = Date.now() + 5 * 60 * 1000;
-    localStorage.setItem(PAST_WEEK_MUTE_KEY, String(until));
-    setMutedUntil(until);
-  };
-
   useEffect(() => {
     if (!isMuted) return;
-    const t = setTimeout(() => setMutedUntil(0), mutedUntil - Date.now());
-    return () => clearTimeout(t);
+    const timer = setTimeout(() => setMutedUntil(0), mutedUntil - Date.now());
+    return () => clearTimeout(timer);
   }, [isMuted, mutedUntil]);
-
   const [pendingAction, setPendingAction] = useState<(() => void | Promise<void>) | null>(null);
   const [showPastWeekModal, setShowPastWeekModal] = useState(false);
 
+  // Inside a batch (one compound edit) the hooks' own confirmPastEdit calls
+  // pass straight through — the batch was already confirmed once as a whole.
+  const batchRef = useRef(false);
   const confirmPastEdit = (action: () => void | Promise<void>) => {
-    if (!isPastWeek || isMuted) { void action(); return; }
+    if (batchRef.current || !isPastWeek || isMuted) { void action(); return; }
     setPendingAction(() => action);
     setShowPastWeekModal(true);
   };
-
-  const executePending = (andMute = false) => {
-    if (andMute) muteWarning();
+  const executePending = (andMute: boolean) => {
+    if (andMute) {
+      const until = Date.now() + 5 * 60 * 1000;
+      writeStored(PAST_WEEK_MUTE_KEY, String(until));
+      setMutedUntil(until);
+    }
     setShowPastWeekModal(false);
     if (pendingAction) void pendingAction();
     setPendingAction(null);
   };
 
-  const weekDates = getWeekDateMap(selectedWeek.startDateIso);
-  const commentKey = (employeeId: string, day: string) =>
-    `${employeeId}::${weekDates[day as keyof typeof weekDates]}`;
-  const dayLabel = (day: string) =>
-    new Intl.DateTimeFormat(locale, { weekday: "long", timeZone: "UTC" }).format(
-      new Date(weekDates[day as keyof typeof weekDates] ?? "1970-01-05"),
-    );
-
-  // ── Availability (sick / vacation) ───────────────────────────────────────
-
+  // ── State hooks ───────────────────────────────────────────────────────────
   const { availability, setAvailability, markAvailability, clearAvailability } = useAvailability({
     dbEmployees,
     weekDates,
@@ -292,62 +373,35 @@ export function BoardClient({
     enqueue,
     confirmPastEdit,
     setAssignmentsState,
-    setOpenCardId,
   });
-
-  // ── Core board state: assignment map, rebuild effect, drag/split/merge ────
 
   const {
     isLoaded,
     draggingDay,
-    draggingDayPart,
     assignToSite,
     sendToPool,
     splitDay,
     mergeDay,
     onDragStart: onBoardDragStart,
-    onDragEnd,
+    clearDragging,
   } = useBoardState({
     dbProjects,
     dbEmployees,
     dbAssignments,
     dbAvailability,
     dbCommentCounts,
-    weekStatusMap,
     selectedWeek,
     weekDates,
     enqueue,
     confirmPastEdit,
     syncPendingRef,
     skippedRebuildRef,
-    assignmentsState,
     setAssignmentsState,
     setAvailability,
     setCommentCounts,
-    setCollapsedRows,
-    openCardId,
-    setOpenCardId,
-    setSitePickerFor,
   });
 
-  // onDragStart also needs to close the copy popover (owned by useCopy, called
-  // below) — composed here rather than threading setCopyPopoverDay into
-  // useBoardState just for this one cross-feature UI nicety.
-  const onDragStart = (start: DragStart) => {
-    onBoardDragStart(start);
-    setCopyPopoverDay(null);
-  };
-
-  // ── Holiday state ─────────────────────────────────────────────────────────
-
-  const {
-    holidayPopoverDay,
-    setHolidayPopoverDay,
-    getHolidayType,
-    isPublicHoliday,
-    applyHoliday,
-    removeHoliday,
-  } = useHolidays({
+  const { getHolidayType, isPublicHoliday, applyHoliday, removeHoliday } = useHolidays({
     dbHolidays,
     dbEmployees,
     weekDates,
@@ -357,287 +411,7 @@ export function BoardClient({
     setAvailability,
   });
 
-  // ── Close day dropdown on outside click or Escape ────────────────────────
-  useEffect(() => {
-    if (!dayDropdownOpen) return;
-    const handleClick = () => setDayDropdownOpen(false);
-    const handleKey = (e: KeyboardEvent) => { if (e.key === "Escape") setDayDropdownOpen(false); };
-    document.addEventListener("click", handleClick);
-    document.addEventListener("keydown", handleKey);
-    return () => {
-      document.removeEventListener("click", handleClick);
-      document.removeEventListener("keydown", handleKey);
-    };
-  }, [dayDropdownOpen]);
-
-  // ── Close holiday popover on outside click or Escape ─────────────────────
-  useEffect(() => {
-    if (!holidayPopoverDay) return;
-    const handleClick = () => setHolidayPopoverDay(null);
-    const handleKey = (e: KeyboardEvent) => { if (e.key === "Escape") setHolidayPopoverDay(null); };
-    document.addEventListener("click", handleClick);
-    document.addEventListener("keydown", handleKey);
-    return () => {
-      document.removeEventListener("click", handleClick);
-      document.removeEventListener("keydown", handleKey);
-    };
-  }, [holidayPopoverDay, setHolidayPopoverDay]);
-
-  // ── Persist collapsed rows to localStorage ────────────────────────────────
-  useEffect(() => {
-    if (collapsedRows === null) return;
-    localStorage.setItem(COLLAPSED_LS_KEY, JSON.stringify([...collapsedRows]));
-  }, [collapsedRows]);
-
-  // ── Collapse guard ────────────────────────────────────────────────────────
-  // A collapsed site row hides its cells entirely. Since workers can now be
-  // put on a site straight from the pool via the site picker (no drag into a
-  // visible cell needed), a collapsed row could end up holding people nobody
-  // can see. So collapsing is only ever effective while a row is empty: any
-  // assignment in any day/half of the week forces the row open.
-  const projectHasAssignments = (projectId: string) => rowHasAssignments(assignmentsState, projectId);
-
-  // Any path can fill a collapsed row — site picker, copy day/week, per-site
-  // day copy, split — and the row opens because isCollapsed is derived from
-  // live state. Its *stored* flag is dropped here, in one place for every
-  // path, so the row doesn't snap shut again the moment it empties.
-  // Only real project ids: "pool"/"sick-vacation" share the flag set, and
-  // fullDayDroppableId("pool", day) is literally the pool's own cell id.
-  const dbProjectIds = useMemo(() => new Set(dbProjects.map((p) => p.id)), [dbProjects]);
-  useEffect(() => {
-    if (!collapsedRows) return;
-    const occupied = [...collapsedRows].filter(
-      (id) => dbProjectIds.has(id) && rowHasAssignments(assignmentsState, id),
-    );
-    if (occupied.length === 0) return;
-    setCollapsedRows((prev) => {
-      const next = new Set(prev);
-      occupied.forEach((id) => next.delete(id));
-      return next;
-    });
-  }, [assignmentsState, collapsedRows, dbProjectIds]);
-
-  // ── Collapse toggle ───────────────────────────────────────────────────────
-  const toggleCollapsed = (id: string) => {
-    setCollapsedRows((prev) => {
-      const next = new Set(prev ?? []);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
-      return next;
-    });
-  };
-
-  // ── Comments dialog ───────────────────────────────────────────────────────
-
-  useEffect(() => {
-    if (!commentsFor) { setCommentsList(null); return; }
-    let cancelled = false;
-    setCommentsList(null);
-    setCommentError(false);
-    const dateIso = weekDates[commentsFor.day as keyof typeof weekDates];
-    if (!dateIso) return;
-    listComments(commentsFor.employeeId, dateIso)
-      .then((list) => { if (!cancelled) setCommentsList(list); })
-      .catch(() => { if (!cancelled) setCommentError(true); });
-    return () => { cancelled = true; };
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- weekDates is a fresh object every render; depending on it would refetch on every re-render instead of only when the dialog target or week changes
-  }, [commentsFor, selectedWeek.startDateIso]);
-
-  const closeComments = () => {
-    setCommentsFor(null);
-    setCommentsList(null);
-    setCommentDraft("");
-    setCommentError(false);
-  };
-
-  const submitComment = () => {
-    if (!commentsFor || !commentDraft.trim()) return;
-    const dateIso = weekDates[commentsFor.day as keyof typeof weekDates];
-    if (!dateIso) return;
-    const { employeeId } = commentsFor;
-    const key = commentKey(employeeId, commentsFor.day);
-    setCommentSaving(true);
-    setCommentError(false);
-    addComment(employeeId, dateIso, commentDraft)
-      .then((created) => {
-        setCommentsList((prev) => [...(prev ?? []), created]);
-        setCommentCounts((prev) => ({ ...prev, [key]: (prev[key] ?? 0) + 1 }));
-        setCommentDraft("");
-      })
-      .catch(() => setCommentError(true))
-      .finally(() => setCommentSaving(false));
-  };
-
-  const removeComment = (commentId: string) => {
-    if (!commentsFor) return;
-    const key = commentKey(commentsFor.employeeId, commentsFor.day);
-    setCommentsList((prev) => (prev ?? []).filter((c) => c.id !== commentId));
-    setCommentCounts((prev) => ({ ...prev, [key]: Math.max(0, (prev[key] ?? 1) - 1) }));
-    deleteComment(commentId).catch(() => setCommentError(true));
-  };
-
-  // ── Close site picker on outside click or Escape ──────────────────────────
-  useEffect(() => {
-    if (!sitePickerFor) return;
-    const handleClick = () => setSitePickerFor(null);
-    const handleKey = (e: KeyboardEvent) => { if (e.key === "Escape") setSitePickerFor(null); };
-    document.addEventListener("click", handleClick);
-    document.addEventListener("keydown", handleKey);
-    return () => {
-      document.removeEventListener("click", handleClick);
-      document.removeEventListener("keydown", handleKey);
-    };
-  }, [sitePickerFor]);
-
-  // ── Hydrate filter from localStorage ─────────────────────────────────────
-  useEffect(() => {
-    const stored = localStorage.getItem(FILTER_MANAGER_KEY);
-    if (stored) setFilterManagerId(stored);
-    const storedYear = localStorage.getItem(FILTER_YEAR_KEY);
-    if (storedYear) {
-      const y = Number(storedYear);
-      if (!isNaN(y)) setFilterYear(y);
-    }
-  }, []);
-
-  // ── Persist filter to localStorage ───────────────────────────────────────
-  useEffect(() => {
-    if (filterManagerId) {
-      localStorage.setItem(FILTER_MANAGER_KEY, filterManagerId);
-    } else {
-      localStorage.removeItem(FILTER_MANAGER_KEY);
-    }
-  }, [filterManagerId]);
-
-  useEffect(() => {
-    if (filterYear !== null) {
-      localStorage.setItem(FILTER_YEAR_KEY, String(filterYear));
-    } else {
-      localStorage.removeItem(FILTER_YEAR_KEY);
-    }
-  }, [filterYear]);
-
-  // ── Pool height — hydrate from localStorage ───────────────────────────────
-  useEffect(() => {
-    const stored = localStorage.getItem(POOL_HEIGHT_LS_KEY);
-    if (stored) {
-      const h = Number(stored);
-      if (!isNaN(h) && h >= POOL_MIN_HEIGHT && h <= POOL_MAX_HEIGHT) {
-        poolHeightRef.current = h;
-        if (poolOverlayRef.current) poolOverlayRef.current.style.maxHeight = `${h}px`;
-      }
-    }
-  }, []);
-
-  const handlePoolResizeStart = (e: React.PointerEvent<HTMLDivElement>) => {
-    e.preventDefault();
-    e.stopPropagation();
-    const handle = e.currentTarget;
-    // Pointer capture keeps every subsequent event routed to this handle — without it,
-    // touch drags get hijacked by the browser as a page-scroll gesture partway through,
-    // and the sequence can be interrupted by whatever element the pointer happens to be over.
-    handle.setPointerCapture(e.pointerId);
-
-    const startY = e.clientY;
-    const startH = poolHeightRef.current;
-
-    const onMove = (ev: PointerEvent) => {
-      ev.preventDefault();
-      const h = Math.min(POOL_MAX_HEIGHT, Math.max(POOL_MIN_HEIGHT, startH + (startY - ev.clientY)));
-      poolHeightRef.current = h;
-      if (poolOverlayRef.current) poolOverlayRef.current.style.maxHeight = `${h}px`;
-    };
-
-    const onUp = (ev: PointerEvent) => {
-      handle.releasePointerCapture(ev.pointerId);
-      handle.removeEventListener("pointermove", onMove);
-      handle.removeEventListener("pointerup", onUp);
-      handle.removeEventListener("pointercancel", onUp);
-      localStorage.setItem(POOL_HEIGHT_LS_KEY, String(poolHeightRef.current));
-    };
-
-    handle.addEventListener("pointermove", onMove);
-    handle.addEventListener("pointerup", onUp);
-    handle.addEventListener("pointercancel", onUp);
-  };
-
-  // ── Close fly-out side menu on outside click or Escape ───────────────────
-  useEffect(() => {
-    if (!sideMenuOpen) return;
-    const handleClick = () => setSideMenuOpen(false);
-    const handleKey = (e: KeyboardEvent) => { if (e.key === "Escape") setSideMenuOpen(false); };
-    document.addEventListener("click", handleClick);
-    document.addEventListener("keydown", handleKey);
-    return () => {
-      document.removeEventListener("click", handleClick);
-      document.removeEventListener("keydown", handleKey);
-    };
-  }, [sideMenuOpen]);
-
-  // ── Filter modal: sync pending selection and handle Escape ──────────────────
-  useEffect(() => {
-    if (!filterModalOpen) return;
-    setPendingManagerId(filterManagerId);
-    setPendingYear(filterYear);
-    const handleKey = (e: KeyboardEvent) => { if (e.key === "Escape") setFilterModalOpen(false); };
-    document.addEventListener("keydown", handleKey);
-    return () => document.removeEventListener("keydown", handleKey);
-  }, [filterModalOpen]); // eslint-disable-line react-hooks/exhaustive-deps
-
-  // ── Close status popover on outside click or Escape ─────────────────────
-  useEffect(() => {
-    if (!statusPopoverProjectId) return;
-    const handleClick = () => setStatusPopoverProjectId(null);
-    const handleKey = (e: KeyboardEvent) => { if (e.key === "Escape") setStatusPopoverProjectId(null); };
-    document.addEventListener("click", handleClick);
-    document.addEventListener("keydown", handleKey);
-    return () => {
-      document.removeEventListener("click", handleClick);
-      document.removeEventListener("keydown", handleKey);
-    };
-  }, [statusPopoverProjectId]);
-
-  // ── Managers that have at least one project ───────────────────────────────
-  const managersWithSites = React.useMemo(() => {
-    const seen = new Map<string, string>();
-    for (const p of dbProjects) {
-      if (p.constructionManagerId && p.constructionManagerName && !seen.has(p.constructionManagerId)) {
-        seen.set(p.constructionManagerId, p.constructionManagerName);
-      }
-    }
-    return [...seen.entries()].map(([id, name]) => ({ id, name }));
-  }, [dbProjects]);
-
-  // ── Effective per-week status ─────────────────────────────────────────────
-  const effectiveStatus = (project: Project): ProjectStatus =>
-    ((weekStatusMap[project.id] ?? project.status) as ProjectStatus);
-
-  // ── Active filter label ───────────────────────────────────────────────────
-  const activeManagerName = filterManagerId
-    ? (managersWithSites.find((m) => m.id === filterManagerId)?.name ?? null)
-    : null;
-  const isFilterActive = filterManagerId !== null || filterYear !== null;
-  const activeFilterLabel = activeManagerName && filterYear !== null
-    ? `${activeManagerName} · ${filterYear}`
-    : (activeManagerName ?? (filterYear !== null ? String(filterYear) : null));
-
-  // ── Filtered projects ─────────────────────────────────────────────────────
-  const visibleProjects = dbProjects.filter((p) => {
-    if (filterManagerId && p.constructionManagerId !== filterManagerId) return false;
-    if (filterYear !== null && !(projectYears[p.id] ?? []).includes(filterYear)) return false;
-    return true;
-  });
-
-  // ── Card toggle ───────────────────────────────────────────────────────────
-
-  const toggleOpenCard = (cardId: string) =>
-    setOpenCardId((prev) => (prev === cardId ? null : cardId));
-
-  // ── Copy day / copy previous week ──────────────────────────────────────────
-
   const {
-    copyPopoverDay,
-    setCopyPopoverDay,
     siteCopyDialog,
     siteCopyResult,
     projectDayCount,
@@ -669,10 +443,204 @@ export function BoardClient({
     availability,
     enqueue,
     confirmPastEdit,
-    setSideMenuOpen,
   });
 
-  // ── Quick status change ───────────────────────────────────────────────────
+  // ── Derived views ─────────────────────────────────────────────────────────
+  const employeeIds = useMemo(() => dbEmployees.map((e) => e.id), [dbEmployees]);
+  const employeeById = useMemo(() => new Map(dbEmployees.map((e) => [e.id, e])), [dbEmployees]);
+  const projectById = useMemo(() => new Map(dbProjects.map((p) => [p.id, p])), [dbProjects]);
+  const slots = useMemo(() => deriveSlots(assignmentsState, availability, employeeIds), [assignmentsState, availability, employeeIds]);
+  const dayViews = useMemo(() => indexDayViews(assignmentsState, availability), [assignmentsState, availability]);
+  const stats = useMemo(() => Object.fromEntries(DAYS.map((d) => [d, dayStats(slots, d)])) as Record<DayName, ReturnType<typeof dayStats>>, [slots]);
+  const viewOf = (employeeId: string, day: DayName) => dayViews.get(`${employeeId}|${day}`) ?? EMPTY_VIEW;
+  const statusOf = (projectId: string): ProjectStatus => ((weekStatusMap[projectId] ?? projectById.get(projectId)?.status ?? "active") as ProjectStatus);
+  const nameOf = (employeeId: string) => shortName(employeeById.get(employeeId)?.name ?? "");
+  const siteName = (projectId: string) => projectById.get(projectId)?.name ?? "";
+
+  const dayFmt = (opts: Intl.DateTimeFormatOptions) => (day: DayName) =>
+    new Intl.DateTimeFormat(locale, { ...opts, timeZone: "UTC" }).format(new Date(weekDates[day]));
+  const dayShort = dayFmt({ weekday: "short" });
+  const dayLong = dayFmt({ weekday: "long" });
+  const dayDate = dayFmt({ day: "numeric", month: "numeric" });
+
+  const noteCount = (employeeId: string, day: DayName, part: DayPart) => {
+    const dateIso = weekDates[day];
+    const n = (scope: DayPart) => commentCounts[commentCountKey(employeeId, dateIso, scope)] ?? 0;
+    return part === "full_day" ? n("full_day") + n("pre_lunch") + n("after_lunch") : n("full_day") + n(part);
+  };
+  const bumpNoteCount = (employeeId: string, day: DayName, scope: DayPart, delta: number) => {
+    const key = commentCountKey(employeeId, weekDates[day], scope);
+    setCommentCounts((prev) => ({ ...prev, [key]: Math.max(0, (prev[key] ?? 0) + delta) }));
+  };
+
+  // ── Undo history ──────────────────────────────────────────────────────────
+  const latestRef = useRef<Snapshot>({ state: assignmentsState, availability });
+  latestRef.current = { state: assignmentsState, availability };
+  const historyRef = useRef<Snapshot[]>([]);
+  // Snapshots only make sense against the data they were taken from: a new
+  // week or fresh server data (holiday, copy, status change) starts over.
+  useEffect(() => { historyRef.current = []; }, [dbAssignments, dbAvailability, selectedWeek.id]);
+
+  /** Run one board edit (possibly several mutations) as a single undoable step. */
+  const edit = (run: () => string | null) => {
+    closePop();
+    confirmPastEdit(() => {
+      const before = latestRef.current;
+      batchRef.current = true;
+      let message: string | null = null;
+      try { message = run(); } finally { batchRef.current = false; }
+      if (message === null) return;
+      historyRef.current.push(before);
+      if (historyRef.current.length > HISTORY_LIMIT) historyRef.current.shift();
+      showToast(message, true);
+    });
+  };
+
+  const undo = () => {
+    const snap = historyRef.current.pop();
+    if (!snap) { showToast(t("toastNothingToUndo"), false); return; }
+    const current = latestRef.current;
+    const changed = changedEmployeeDays(
+      indexEmployeeDays(snap.state, snap.availability),
+      indexEmployeeDays(current.state, current.availability),
+    );
+    setAssignmentsState(snap.state);
+    setAvailability(snap.availability);
+    const weekId = selectedWeek.id;
+    for (const c of changed) {
+      const dateIso = weekDates[c.day as DayName];
+      if (dateIso) enqueue("restoreEmployeeDay", () => restoreEmployeeDay(c.employeeId, dateIso, weekId, c.state));
+    }
+    closePop();
+    showToast(t("toastUndone"), false);
+  };
+
+  // ── Edits ─────────────────────────────────────────────────────────────────
+  /**
+   * Put one entry (a chip, or a free pool card when fromProjectId is null) on
+   * a site. A half that lands next to its own other half on the same site
+   * becomes one full day instead of two half chips.
+   */
+  const placeEntry = (employeeId: string, day: DayName, part: DayPart, fromProjectId: string | null, toProjectId: string) => {
+    if (part !== "full_day") {
+      const v = viewOf(employeeId, day);
+      const other = part === "pre_lunch" ? v.pm : v.am;
+      if (other?.kind === "site" && other.projectId === toProjectId) {
+        mergeDay(employeeId, day, cellOf(toProjectId, day, otherHalf(part)));
+        return;
+      }
+    }
+    const source = fromProjectId ? cellOf(fromProjectId, day, part) : poolCellOf(day, part);
+    assignToSite(employeeId, day, toProjectId, source, part);
+  };
+
+  /** Free pool entries of one person on one day (a whole day, or one free half). */
+  const freeOf = (employeeId: string, day: DayName) =>
+    freeEntries(apiBase(), day).filter((e) => e.employee.id === employeeId);
+
+  const placeMany = (employeeIds: string[], days: readonly DayName[], projectId: string) => {
+    let placedDays = 0;
+    const placedPeople = new Set<string>();
+    let skipped = 0;
+    for (const id of employeeIds) {
+      let any = false;
+      for (const day of days) {
+        if (isPublicHoliday(day)) continue;
+        const entries = freeOf(id, day);
+        for (const e of entries) placeEntry(id, day, e.part, null, projectId);
+        if (entries.length) { placedDays++; any = true; }
+      }
+      if (any) placedPeople.add(id); else skipped++;
+    }
+    return { placedDays, placedPeople: placedPeople.size, skipped };
+  };
+
+  const who = (ids: string[], count: number) => (count === 1 && ids.length === 1 ? nameOf(ids[0]!) : t("peopleCount", { count }));
+  const absenceName = (status: AvailabilityStatus) => t(`absence_${status}`);
+
+  const ops: BoardOps = {
+    moveTo: (ref, toProjectId) => edit(() => {
+      if (ref.projectId === toProjectId) return null;
+      placeEntry(ref.employeeId, ref.day, ref.part, ref.projectId, toProjectId);
+      return t("toastMoved", { name: nameOf(ref.employeeId), site: siteName(toProjectId), day: dayShort(ref.day) });
+    }),
+    pmElsewhere: (ref, toProjectId) => edit(() => {
+      if (!ref.projectId || ref.projectId === toProjectId) return null;
+      splitDay(ref.employeeId, ref.day, fullDayDroppableId(ref.projectId, ref.day));
+      assignToSite(ref.employeeId, ref.day, toProjectId, afterLunchDroppableId(ref.projectId, ref.day), "after_lunch");
+      return t("toastPmMoved", { name: nameOf(ref.employeeId), site: siteName(toProjectId), day: dayShort(ref.day) });
+    }),
+    extendToFullDay: (ref) => edit(() => {
+      if (!ref.projectId) return null;
+      mergeDay(ref.employeeId, ref.day, cellOf(ref.projectId, ref.day, ref.part));
+      return t("toastFullDay", { name: nameOf(ref.employeeId), site: siteName(ref.projectId), day: dayShort(ref.day) });
+    }),
+    unassign: (ref) => edit(() => {
+      if (!ref.projectId) return null;
+      sendToPool(ref.employeeId, ref.day, cellOf(ref.projectId, ref.day, ref.part), ref.part);
+      return t("toastUnassigned", { name: nameOf(ref.employeeId), day: dayShort(ref.day) });
+    }),
+    markAbsent: (employeeId, day, part, status) => edit(() => {
+      markAvailability(employeeId, day, status, part);
+      return t("toastAbsent", { name: nameOf(employeeId), status: absenceName(status), day: dayShort(day), half: part === "full_day" ? "" : part === "pre_lunch" ? t("am") : t("pm") });
+    }),
+    clearAbsent: (employeeId, day, part) => edit(() => {
+      clearAvailability(employeeId, day, part);
+      return t("toastAbsenceRemoved", { name: nameOf(employeeId), day: dayShort(day) });
+    }),
+    weekAbsent: (employeeId, status) => edit(() => {
+      let touched = 0, replaced = 0;
+      for (const day of DAYS) {
+        if (isPublicHoliday(day)) continue;
+        const v = viewOf(employeeId, day);
+        if (status) {
+          if ([v.full, v.am, v.pm].some((x) => x?.kind === "site")) replaced++;
+          markAvailability(employeeId, day, status, "full_day");
+          touched++;
+        } else {
+          for (const [part, x] of [["full_day", v.full], ["pre_lunch", v.am], ["after_lunch", v.pm]] as const) {
+            if (x?.kind === "absent") { clearAvailability(employeeId, day, part); touched++; }
+          }
+        }
+      }
+      if (!touched) return null;
+      return status
+        ? t("toastWeekAbsent", { name: nameOf(employeeId), status: absenceName(status), replaced })
+        : t("toastAbsencesCleared", { name: nameOf(employeeId) });
+    }),
+    placeOnDay: (employeeIds, day, projectId) => {
+      setSelection(new Set());
+      setPoolOpen(false);
+      edit(() => {
+        const r = placeMany(employeeIds, [day], projectId);
+        if (!r.placedDays) { showToast(t("toastNonePlaced"), false); return null; }
+        return t("toastPlaced", { who: who(employeeIds, r.placedPeople), site: siteName(projectId), day: dayShort(day), skipped: r.skipped });
+      });
+    },
+    placeWeek: (employeeIds, projectId) => {
+      setSelection(new Set());
+      setPoolOpen(false);
+      edit(() => {
+        const r = placeMany(employeeIds, DAYS, projectId);
+        if (!r.placedDays) { showToast(t("toastNoFreeDays"), false); return null; }
+        return t("toastPlacedWeek", { who: who(employeeIds, r.placedPeople), site: siteName(projectId), days: r.placedDays });
+      });
+    },
+    undo,
+    transitionSite: (projectId, to) => { closePop(); handleStatusTransition(projectId, to); },
+    requestCopyDay: (sourceDay, targetDay) => { closePop(); requestCopyDay(sourceDay, targetDay); },
+    openSiteDayCopy: (projectId, day, anchor) => { closePop(); setSiteDayCopyFor({ projectId, day, left: anchor.left, top: anchor.bottom }); },
+    applyHoliday: (day, type) => { closePop(); applyHoliday(day, type); },
+    removeHoliday: (day) => { closePop(); removeHoliday(day); },
+    openCopyWeek: () => setCopyWeekModalOpen(true),
+    openFilter: () => setFilterModalOpen(true),
+    clearFilter: () => applyFilter(null, null),
+  };
+
+  // ── Site status ───────────────────────────────────────────────────────────
+  const [completingTransition, setCompletingTransition] = useState<{ projectId: string; status: ProjectStatus; assignmentCount: number } | null>(null);
+  const [holdingTransition, setHoldingTransition] = useState<{ projectId: string; assignmentCount: number } | null>(null);
+  const [applyingStatusChange, setApplyingStatusChange] = useState(false);
 
   const countProjectAssignments = (projectId: string) => {
     let n = 0;
@@ -684,24 +652,20 @@ export function BoardClient({
     return n;
   };
 
-  const handleStatusTransition = (projectId: string, toStatus: ProjectStatus) => {
-    setStatusPopoverProjectId(null);
+  function handleStatusTransition(projectId: string, toStatus: ProjectStatus) {
     if (getSuperStatus(toStatus) === "completed") {
       setCompletingTransition({ projectId, status: toStatus, assignmentCount: countProjectAssignments(projectId) });
       return;
     }
     if (toStatus === "on_hold") {
       const count = countProjectAssignments(projectId);
-      if (count > 0) {
-        setHoldingTransition({ projectId, assignmentCount: count });
-        return;
-      }
+      if (count > 0) { setHoldingTransition({ projectId, assignmentCount: count }); return; }
     }
     setApplyingStatusChange(true);
-    void setSiteTransition(projectId, selectedWeek.param, toStatus).then(() => {
-      router.refresh();
-    }).finally(() => setApplyingStatusChange(false));
-  };
+    void setSiteTransition(projectId, selectedWeek.param, toStatus)
+      .then(() => { showToast(t("toastStatus", { site: siteName(projectId), status: t(`statusName_${toStatus}`) }), false); router.refresh(); })
+      .finally(() => setApplyingStatusChange(false));
+  }
 
   const handleConfirmComplete = async () => {
     if (!completingTransition) return;
@@ -737,950 +701,257 @@ export function BoardClient({
     }
   };
 
-  // ── Render ────────────────────────────────────────────────────────────────
+  // ── Drag and drop ─────────────────────────────────────────────────────────
+  const onDragStart = (start: DragStart) => {
+    onBoardDragStart(start);
+    closePop();
+  };
+  const onDragEnd = (result: DropResult) => {
+    clearDragging();
+    const { destination, source, draggableId } = result;
+    if (!destination) return;
+    const { employeeId, day, dayPart } = parseFromDraggableId(draggableId);
+    if (getDayFromDroppableId(destination.droppableId) !== day) return;
+    const fromProjectId = getProjectIdFromDroppableId(source.droppableId);
+    const toProjectId = getProjectIdFromDroppableId(destination.droppableId);
+    const ref: ChipRef = { employeeId, day: day as DayName, part: dayPart, projectId: fromProjectId };
+    if (!toProjectId) { if (fromProjectId) ops.unassign(ref); return; }
+    if (toProjectId !== fromProjectId) ops.moveTo(ref, toProjectId);
+  };
+
+  // ── Search / jump ─────────────────────────────────────────────────────────
+  const [flashId, setFlashId] = useState<string | null>(null);
+  const jump = (target: JumpTarget) => {
+    setPaletteOpen(false);
+    closePop();
+    if (isPhone) {
+      if (target.type === "person") { openPop({ kind: "personDay", employeeId: target.id, day: selectedDay }, null); return; }
+      setPhoneTab("sites");
+      openPop({ kind: "site", projectId: target.id }, null);
+      return;
+    }
+    if (target.type === "site") {
+      setViewState("sites");
+      // Make sure the row is rendered: open the folded group it sits in.
+      if (!rowHasAssignments(assignmentsState, target.id) && !pinned.has(target.id)) {
+        setExpandedGroups((prev) => new Set([...prev, statusOf(target.id) === "on_hold" ? "hold" : "empty"]));
+      }
+    } else {
+      setViewState("people");
+      setPeopleFilter("all");
+    }
+    setFlashId(target.id);
+  };
+  useEffect(() => {
+    if (!flashId) return;
+    const row = document.querySelector(`[data-row="${CSS.escape(flashId)}"]`);
+    row?.querySelector(".gb-sitecell, .gb-pcell")?.scrollIntoView?.({ block: "center", inline: "nearest" });
+    row?.classList.add("flash");
+    const timer = setTimeout(() => { row?.classList.remove("flash"); setFlashId(null); }, 1900);
+    return () => clearTimeout(timer);
+  }, [flashId]);
+
+  // ── Keyboard ──────────────────────────────────────────────────────────────
+  const undoRef = useRef(undo);
+  undoRef.current = undo;
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const typing = (e.target as HTMLElement | null)?.closest("input, textarea, select, [contenteditable='true']");
+      const mod = e.ctrlKey || e.metaKey;
+      if (mod && e.key.toLowerCase() === "k") { e.preventDefault(); setPaletteOpen((o) => !o); return; }
+      if (mod && e.key.toLowerCase() === "z" && !e.shiftKey && !typing) { e.preventDefault(); undoRef.current(); return; }
+      if (e.key === "Escape" && !typing) setSelection(new Set());
+    };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, []);
+
+  // ── Context value ─────────────────────────────────────────────────────────
+  function apiBase(): BoardApi {
+    return {
+      employees: dbEmployees,
+      employeeById,
+      projects: visibleProjects,
+      projectById,
+      statusOf,
+      state: assignmentsState,
+      availability,
+      slots,
+      viewOf,
+      statsOf: (day) => stats[day],
+      dayShort,
+      dayLong,
+      dayDate,
+      dateIsoOf: (day) => weekDates[day],
+      holidayOf: (day) => getHolidayType(day),
+      noteCount,
+      bumpNoteCount,
+      isOccupied: (projectId) => rowHasAssignments(assignmentsState, projectId),
+      selectedDay,
+      setSelectedDay: (day) => { setSelectedDay(day); setSelection(new Set()); },
+      view,
+      setView,
+      peopleFilter,
+      setPeopleFilter,
+      density,
+      setDensity,
+      groupByManager,
+      setGroupByManager,
+      foldEmpty,
+      setFoldEmpty,
+      expandedGroups,
+      toggleGroup,
+      pinned,
+      togglePin,
+      selection,
+      toggleSelect: (id) => setSelection((prev) => {
+        const next = new Set(prev);
+        if (next.has(id)) next.delete(id); else next.add(id);
+        return next;
+      }),
+      clearSelection: () => setSelection(new Set()),
+      wholeWeek,
+      setWholeWeek,
+      draggingDay,
+      pop,
+      popAnchor,
+      openPop,
+      closePop,
+      ops,
+      filterLabel,
+      isPhone,
+    };
+  }
 
   if (!isLoaded) return <div className="p-10 text-[var(--color-text-primary)] bg-[var(--color-bg-page)]">{t("loading")}</div>;
 
-  /**
-   * Render a project day cell.
-   * Full-day cards sit above the horizontal divider.
-   * Below it: AM cards on the left and PM cards on the right, separated by a
-   * vertical line. The divider and half-day section are only shown when at
-   * least one half-day card exists (or the user is dragging a half-day card
-   * onto this day column so the drop zones need to be visible).
-   */
-  const renderCell = (projectId: string, day: string, { readOnly = false }: { readOnly?: boolean } = {}) => {
-    const fdId   = fullDayDroppableId(projectId, day);
-    const preId  = preLunchDroppableId(projectId, day);
-    const postId = afterLunchDroppableId(projectId, day);
-
-    const isDimmed = Boolean(draggingDay && day !== draggingDay);
-    const isDraggingFullHere = draggingDay === day && draggingDayPart === "full_day";
-    const isDraggingAmHere   = draggingDay === day && draggingDayPart === "pre_lunch";
-    const isDraggingPmHere   = draggingDay === day && draggingDayPart === "after_lunch";
-    const isDraggingHalfHere = isDraggingAmHere || isDraggingPmHere;
-    const isPubHoliday = isPublicHoliday(day);
-    // readOnly: an on-hold row still holding people. Shown so nobody is
-    // hidden, but nothing new may land on it; cards can still be moved off.
-    const dropDisabled = isPubHoliday || readOnly;
-
-    const hasAm = (assignmentsState[preId]  ?? []).length > 0;
-    const hasPm = (assignmentsState[postId] ?? []).length > 0;
-    const hasHalves = hasAm || hasPm;
-
-    // showHalfSection drives LAYOUT (size/padding/divider/labels) and only
-    // toggles when halves actually exist — never on drag — so @hello-pangea/dnd's
-    // cached droppable positions don't go stale mid-drag from a layout shift.
-    // showDropHint surfaces the AM/PM zones during a half-day drag without
-    // resizing them: opacity + background only.
-    const showHalfSection = hasHalves;
-    const showDropHint = isDraggingHalfHere && !hasHalves;
-
-    return (
-      <div
-        key={day}
-        className={`day-cell group/cell relative w-full lg:min-w-max lg:flex-1 flex flex-col rounded-md border transition-opacity duration-150 overflow-hidden ${
-          day === activeDay ? "" : "hidden"
-        } lg:flex lg:flex-col ${
-          isDimmed ? "opacity-30 border-[var(--color-border-subtle)] bg-[var(--color-bg-surface)]"
-          : dropDisabled ? "opacity-50 border-[var(--color-border-subtle)] bg-[var(--color-bg-surface)]"
-          : "border-[var(--color-border-subtle)] bg-[var(--color-bg-surface)]"
-        }`}
-      >
-        {/* Copy-from-another-day control — hidden until hover on desktop, always visible on touch (no hover support) */}
-        {!dropDisabled && (
-          <button
-            type="button"
-            onClick={(e) => {
-              e.stopPropagation();
-              const rect = e.currentTarget.getBoundingClientRect();
-              setSiteDayCopyFor({ projectId, day, left: rect.left, top: rect.bottom });
-            }}
-            title={t("siteDayCopyControlTitle")}
-            className="absolute right-1.5 top-1.5 z-20 flex h-5 w-5 items-center justify-center rounded bg-[var(--color-copy-btn)] text-[var(--color-copy-btn-text)] opacity-0 transition-opacity hover:bg-[var(--color-copy-btn-hover)] hover:text-[var(--color-text-primary)] group-hover/cell:opacity-100 [@media(hover:none)]:opacity-100"
-          >
-            <CopyIcon size={11} />
-          </button>
-        )}
-
-        {/* Full-day section */}
-        <Droppable droppableId={fdId} type={day} isDropDisabled={dropDisabled}>
-          {(provided, snapshot) => (
-            <div
-              ref={provided.innerRef}
-              {...provided.droppableProps}
-              className={`flex-1 min-h-[56px] p-2.5 flex flex-col gap-2.5 transition-colors ${
-                snapshot.isDraggingOver
-                  ? "bg-[var(--color-bg-hover)]"
-                  : isDraggingFullHere
-                    ? "bg-[var(--color-nav-active-bg)]"
-                    : ""
-              }`}
-            >
-              {(assignmentsState[fdId] ?? []).map((entry, index) => (
-                <EmployeeCard
-                  key={`${entry.employee.id}-${day}-full`}
-                  employee={entry.employee}
-                  index={index}
-                  draggableId={getDraggableId(entry.employee.id, day, "full_day")}
-                  dayPart="full_day"
-                  isOpen={openCardId === getDraggableId(entry.employee.id, day, "full_day")}
-                  onToggle={() => toggleOpenCard(getDraggableId(entry.employee.id, day, "full_day"))}
-                  onMarkSick={() => markAvailability(entry.employee.id, day, "sick", entry.dayPart)}
-                  onMarkVacation={() => markAvailability(entry.employee.id, day, "vacation", entry.dayPart)}
-                  onMarkSchool={entry.employee.role === "apprentice" ? () => markAvailability(entry.employee.id, day, "school", entry.dayPart) : undefined}
-                  onSplitDay={() => splitDay(entry.employee.id, day, fdId)}
-                  onAssignToSite={isPubHoliday ? undefined : (anchor) => {
-                    setOpenCardId(null);
-                    setSitePickerFor({ employeeId: entry.employee.id, day, sourceCellId: fdId, dayPart: entry.dayPart, ...anchor });
-                  }}
-                  commentCount={commentCounts[commentKey(entry.employee.id, day)] ?? 0}
-                  onOpenComments={() => { setOpenCardId(null); setCommentsFor({ employeeId: entry.employee.id, day }); }}
-                />
-              ))}
-              {provided.placeholder}
-            </div>
-          )}
-        </Droppable>
-
-        {/* Horizontal divider — only when this cell has split employees */}
-        {showHalfSection && <div className="half-day-divider mx-2.5" />}
-
-        {/* AM / PM columns — always mounted for DnD at real height so @hello-pangea/dnd
-             can detect them even before any split exists in this cell.
-             Invisible (opacity-0) when there is nothing to show; visible on drag-over.
-             isDropDisabled prevents AM cards landing in PM and vice versa. */}
-        <div className="half-day-cols overflow-hidden flex-none">
-          {/* AM column — rejects PM card drops */}
-          <Droppable
-            droppableId={preId}
-            type={`${day}-half`}
-            isDropDisabled={dropDisabled || draggingDayPart === "after_lunch"}
-          >
-            {(provided, snapshot) => {
-              return (
-                <div
-                  ref={provided.innerRef}
-                  {...provided.droppableProps}
-                  className={`half-day-col flex flex-col gap-2 transition-all ${
-                    showHalfSection ? "p-2 pb-2.5 half-col-visible" : "half-col-collapsed"
-                  } ${showHalfSection || showDropHint ? "" : "opacity-0"} ${
-                    snapshot.isDraggingOver
-                      ? "bg-[var(--am-zone-active)]"
-                      : showHalfSection || showDropHint
-                        ? "bg-[var(--am-zone)]"
-                        : ""
-                  }`}
-                >
-                  {showHalfSection && (
-                    <div className="text-[9px] font-semibold text-[var(--color-text-muted)] uppercase tracking-wider">{t("am")}</div>
-                  )}
-                  {(assignmentsState[preId] ?? []).map((entry, index) => (
-                    <EmployeeCard
-                      key={`${entry.employee.id}-${day}-pre`}
-                      employee={entry.employee}
-                      index={index}
-                      draggableId={getDraggableId(entry.employee.id, day, "pre_lunch")}
-                      dayPart="pre_lunch"
-                      isOpen={openCardId === getDraggableId(entry.employee.id, day, "pre_lunch")}
-                      onToggle={() => toggleOpenCard(getDraggableId(entry.employee.id, day, "pre_lunch"))}
-                      onMarkSick={() => markAvailability(entry.employee.id, day, "sick", entry.dayPart)}
-                      onMarkVacation={() => markAvailability(entry.employee.id, day, "vacation", entry.dayPart)}
-                      onMarkSchool={entry.employee.role === "apprentice" ? () => markAvailability(entry.employee.id, day, "school", entry.dayPart) : undefined}
-                      onMergeDay={() => mergeDay(entry.employee.id, day, preId)}
-                      onAssignToSite={isPubHoliday ? undefined : (anchor) => {
-                        setOpenCardId(null);
-                        setSitePickerFor({ employeeId: entry.employee.id, day, sourceCellId: preId, dayPart: entry.dayPart, ...anchor });
-                      }}
-                      commentCount={commentCounts[commentKey(entry.employee.id, day)] ?? 0}
-                      onOpenComments={() => { setOpenCardId(null); setCommentsFor({ employeeId: entry.employee.id, day }); }}
-                    />
-                  ))}
-                  {provided.placeholder}
-                </div>
-              );
-            }}
-          </Droppable>
-
-          {/* Divider — shown whenever the split section is visible */}
-          {showHalfSection && <div className="half-day-col-divider" />}
-
-          {/* PM column — rejects AM card drops */}
-          <Droppable
-            droppableId={postId}
-            type={`${day}-half`}
-            isDropDisabled={dropDisabled || draggingDayPart === "pre_lunch"}
-          >
-            {(provided, snapshot) => {
-              return (
-                <div
-                  ref={provided.innerRef}
-                  {...provided.droppableProps}
-                  className={`half-day-col flex flex-col gap-2 transition-all ${
-                    showHalfSection ? "p-2 pb-2.5 half-col-visible" : "half-col-collapsed"
-                  } ${showHalfSection || showDropHint ? "" : "opacity-0"} ${
-                    snapshot.isDraggingOver
-                      ? "bg-[var(--pm-zone-active)]"
-                      : showHalfSection || showDropHint
-                        ? "bg-[var(--pm-zone)]"
-                        : ""
-                  }`}
-                >
-                  {showHalfSection && (
-                    <div className="text-[9px] font-semibold text-[var(--color-text-muted)] uppercase tracking-wider">{t("pm")}</div>
-                  )}
-                  {(assignmentsState[postId] ?? []).map((entry, index) => (
-                    <EmployeeCard
-                      key={`${entry.employee.id}-${day}-post`}
-                      employee={entry.employee}
-                      index={index}
-                      draggableId={getDraggableId(entry.employee.id, day, "after_lunch")}
-                      dayPart="after_lunch"
-                      isOpen={openCardId === getDraggableId(entry.employee.id, day, "after_lunch")}
-                      onToggle={() => toggleOpenCard(getDraggableId(entry.employee.id, day, "after_lunch"))}
-                      onMarkSick={() => markAvailability(entry.employee.id, day, "sick", entry.dayPart)}
-                      onMarkVacation={() => markAvailability(entry.employee.id, day, "vacation", entry.dayPart)}
-                      onMarkSchool={entry.employee.role === "apprentice" ? () => markAvailability(entry.employee.id, day, "school", entry.dayPart) : undefined}
-                      onMergeDay={() => mergeDay(entry.employee.id, day, postId)}
-                      onAssignToSite={isPubHoliday ? undefined : (anchor) => {
-                        setOpenCardId(null);
-                        setSitePickerFor({ employeeId: entry.employee.id, day, sourceCellId: postId, dayPart: entry.dayPart, ...anchor });
-                      }}
-                      commentCount={commentCounts[commentKey(entry.employee.id, day)] ?? 0}
-                      onOpenComments={() => { setOpenCardId(null); setCommentsFor({ employeeId: entry.employee.id, day }); }}
-                    />
-                  ))}
-                  {provided.placeholder}
-                </div>
-              );
-            }}
-          </Droppable>
-        </div>
-      </div>
-    );
-  };
+  const api = apiBase();
 
   return (
-  <DragDropContext onDragEnd={onDragEnd} onDragStart={onDragStart}>
-    <div className="h-dvh bg-[var(--color-bg-page)] font-sans text-[var(--color-text-primary)] flex flex-col lg:flex-row">
-      <Sidebar mobileOpen={navSidebarOpen} onMobileClose={() => setNavSidebarOpen(false)} />
-      <div className="flex-1 flex flex-col min-h-0 min-w-0 lg:pl-14">
-
-        {/* Mobile header — outside scroll area so content never scrolls behind it */}
-        <div className="lg:hidden flex items-center gap-2 bg-[var(--color-bg-page)] px-4 pt-4 pb-2 shadow-[0_6px_0_6px_var(--color-bg-page)]">
-
-          {/* Hamburger button — top-left */}
-          <button
-            type="button"
-            onClick={() => setNavSidebarOpen(true)}
-            title={t("openMenu")}
-            className="flex h-9 w-9 flex-shrink-0 items-center justify-center rounded-lg bg-[var(--color-bg-surface)] text-[var(--color-text-secondary)] transition-colors hover:bg-[var(--color-border-subtle)] hover:text-[var(--color-text-primary)]"
-          >
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-              <line x1="3" y1="6" x2="21" y2="6" />
-              <line x1="3" y1="12" x2="21" y2="12" />
-              <line x1="3" y1="18" x2="21" y2="18" />
-            </svg>
-          </button>
-
-          {/* Day selector pill */}
-          <div className="relative inline-flex items-center rounded-full bg-[var(--color-pill-bg)] text-sm font-medium text-[var(--color-text-secondary)]">
-            <button
-              type="button"
-              onClick={(e) => { e.stopPropagation(); setDayDropdownOpen((o) => !o); }}
-              className="flex items-center gap-1.5 px-4 py-2 text-[var(--color-text-primary)] transition hover:text-[var(--color-text-primary)]"
-            >
-              {dayLabel(activeDay)}
-              <svg className="h-3 w-3 text-[var(--color-pill-text)]" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2.5}>
-                <path strokeLinecap="round" strokeLinejoin="round" d="M19 9l-7 7-7-7" />
-              </svg>
-            </button>
-            {dayDropdownOpen && (
-              <div className="absolute top-full left-0 z-50 mt-2 min-w-[160px] overflow-hidden rounded-xl border border-[var(--color-border-subtle)] bg-[var(--color-bg-surface)] shadow-xl">
-                {DAYS.map((day) => (
-                  <button
-                    key={day}
-                    type="button"
-                    onClick={() => { setActiveDay(day); setDayDropdownOpen(false); }}
-                    className={`block w-full text-left px-4 py-2.5 text-sm font-medium transition ${
-                      day === activeDay
-                        ? "bg-accent text-white"
-                        : "text-[var(--color-text-secondary)] hover:bg-[var(--color-bg-hover)] hover:text-[var(--color-text-primary)]"
-                    }`}
-                  >
-                    {dayLabel(day)}
-                  </button>
-                ))}
-              </div>
-            )}
-          </div>
-
-          {/* Week selector pill */}
-          <div className="ml-auto relative inline-flex items-center rounded-full bg-[var(--color-pill-bg)] text-sm font-medium text-[var(--color-text-secondary)]">
-            <Link
-              href={`/board?week=${getPreviousWeekParam(selectedWeek.startDateIso)}`}
-              className="px-3 py-2 transition hover:text-[var(--color-text-primary)]"
-            >
-              &#8249;
-            </Link>
-            <div className="h-4 w-px bg-[var(--color-pill-divider)]" />
-            <button
-              type="button"
-              onClick={(e) => { e.stopPropagation(); setWeekDropdownOpen((o) => !o); }}
-              className="flex items-center gap-1.5 px-4 py-2 text-[var(--color-text-primary)] transition hover:text-[var(--color-text-primary)]"
-            >
-              {selectedWeek.label}
-              <svg className="h-3 w-3 text-[var(--color-pill-text)]" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2.5}>
-                <path strokeLinecap="round" strokeLinejoin="round" d="M19 9l-7 7-7-7" />
-              </svg>
-            </button>
-            <div className="h-4 w-px bg-[var(--color-pill-divider)]" />
-            <Link
-              href={`/board?week=${getNextWeekParam(selectedWeek.startDateIso)}`}
-              className="px-3 py-2 transition hover:text-[var(--color-text-primary)]"
-            >
-              &#8250;
-            </Link>
-            {weekDropdownOpen && (
-              <div className="absolute top-full right-0 z-50 mt-2 min-w-[200px] overflow-hidden rounded-xl border border-[var(--color-border-subtle)] bg-[var(--color-bg-surface)] shadow-xl">
-                {weeks.map((week) => (
-                  <Link
-                    key={week.id}
-                    href={`/board?week=${week.param}`}
-                    onClick={() => setWeekDropdownOpen(false)}
-                    className={`block px-4 py-2.5 text-sm font-medium transition ${
-                      week.id === selectedWeek.id
-                        ? "bg-accent text-white"
-                        : "text-[var(--color-text-secondary)] hover:bg-[var(--color-bg-hover)] hover:text-[var(--color-text-primary)]"
-                    }`}
-                  >
-                    {week.label}
-                  </Link>
-                ))}
-              </div>
-            )}
-          </div>
-        </div>
-
-        <main className="flex-1 overflow-auto min-h-0 px-4 flex flex-col">
-
-        {/* Week selector — desktop only */}
-        <div className="mt-4 mb-6 hidden lg:flex items-center justify-center bg-[var(--color-bg-page)] relative">
-          <div className="absolute right-0 top-1/2 -translate-y-1/2">
-            <ThemeToggle />
-          </div>
-          <div className="relative inline-flex items-center rounded-full bg-[var(--color-pill-bg)] text-sm font-medium text-[var(--color-text-secondary)]">
-            <Link
-              href={`/board?week=${getPreviousWeekParam(selectedWeek.startDateIso)}`}
-              className="px-3 py-2 transition hover:text-[var(--color-text-primary)]"
-            >
-              &#8249;
-            </Link>
-            <div className="h-4 w-px bg-[var(--color-pill-divider)]" />
-            <button
-              type="button"
-              onClick={() => setWeekDropdownOpen((o) => !o)}
-              className="flex items-center gap-1.5 px-4 py-2 text-[var(--color-text-primary)] transition hover:text-[var(--color-text-primary)]"
-            >
-              {selectedWeek.label}
-              <svg className="h-3 w-3 text-[var(--color-pill-text)]" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2.5}>
-                <path strokeLinecap="round" strokeLinejoin="round" d="M19 9l-7 7-7-7" />
-              </svg>
-            </button>
-            <div className="h-4 w-px bg-[var(--color-pill-divider)]" />
-            <Link
-              href={`/board?week=${getNextWeekParam(selectedWeek.startDateIso)}`}
-              className="px-3 py-2 transition hover:text-[var(--color-text-primary)]"
-            >
-              &#8250;
-            </Link>
-            {weekDropdownOpen && (
-              <div className="absolute top-full left-1/2 z-50 mt-2 min-w-[200px] -translate-x-1/2 overflow-hidden rounded-xl border border-[var(--color-border-subtle)] bg-[var(--color-bg-surface)] shadow-xl">
-                {weeks.map((week) => (
-                  <Link
-                    key={week.id}
-                    href={`/board?week=${week.param}`}
-                    onClick={() => setWeekDropdownOpen(false)}
-                    className={`block px-4 py-2.5 text-sm font-medium transition ${
-                      week.id === selectedWeek.id
-                        ? "bg-accent text-white"
-                        : "text-[var(--color-text-secondary)] hover:bg-[var(--color-bg-hover)] hover:text-[var(--color-text-primary)]"
-                    }`}
-                  >
-                    {week.label}
-                  </Link>
-                ))}
-              </div>
-            )}
-          </div>
-
-        </div>
-
-          <div className="w-full lg:min-w-max flex flex-col gap-4">
-
-            {/* Day headers — sticky so column labels stay visible while scrolling */}
-            <div className="sticky top-0 z-[35] hidden lg:flex gap-4 bg-[var(--color-bg-page)] -mt-4 pt-4 pb-2 shadow-[0_6px_0_6px_var(--color-bg-page)]">
-              {DAYS.map((day) => (
-                <DayHeaderCell
-                  key={day}
-                  day={day}
-                  dayLabel={dayLabel}
-                  activeDay={activeDay}
-                  draggingDay={draggingDay}
-                  holidayType={getHolidayType(day)}
-                  copyPopoverDay={copyPopoverDay}
-                  setCopyPopoverDay={setCopyPopoverDay}
-                  holidayPopoverDay={holidayPopoverDay}
-                  setHolidayPopoverDay={setHolidayPopoverDay}
-                  requestCopyDay={requestCopyDay}
-                  applyHoliday={applyHoliday}
-                  removeHoliday={removeHoliday}
+    <BoardContext.Provider value={api}>
+      <div className="h-dvh bg-[var(--color-bg-page)] font-sans text-[var(--color-text-primary)] flex flex-col lg:flex-row">
+        <Sidebar mobileOpen={navOpen} onMobileClose={() => setNavOpen(false)} />
+        <div className="flex-1 flex flex-col min-h-0 min-w-0 lg:pl-14">
+          {isPhone ? (
+            <PhoneBoard
+              selectedWeek={selectedWeek}
+              weeks={weeks}
+              tab={phoneTab}
+              setTab={setPhoneTab}
+              onOpenNav={() => setNavOpen(true)}
+              onOpenPalette={() => setPaletteOpen(true)}
+            />
+          ) : (
+            <DragDropContext onDragStart={onDragStart} onDragEnd={onDragEnd}>
+              <div className={`gb ${selection.size ? "selecting" : ""}`}>
+                <Toolbar
+                  selectedWeek={selectedWeek}
+                  weeks={weeks}
+                  canCopyPreviousWeek={Boolean(previousWeek)}
+                  onOpenNav={() => setNavOpen(true)}
+                  onTogglePool={() => setPoolOpen((o) => !o)}
+                  onOpenPalette={() => setPaletteOpen(true)}
                 />
-              ))}
-            </div>
-
-            {/* Project swimlanes — active / planned */}
-            {visibleProjects
-              .filter((p) => {
-                const s = effectiveStatus(p);
-                return s !== "done" && s !== "inactive" && s !== "on_hold";
-              })
-              .map((project) => {
-                // Rows holding people never collapse, however the stored
-                // collapse flag reads — see projectHasAssignments above.
-                const canCollapse = !projectHasAssignments(project.id);
-                const isCollapsed = canCollapse && (collapsedRows ?? new Set()).has(project.id);
-                // No "planned" dimming here: planned sites never reach the
-                // board (services/board.ts only sends ongoing ones).
-                const es = effectiveStatus(project);
-                return (
-                  <div key={project.id} className="flex flex-col gap-2">
-                    <div className="flex items-center gap-2 py-1">
-                      <button
-                        type="button"
-                        onClick={() => canCollapse && toggleCollapsed(project.id)}
-                        disabled={!canCollapse}
-                        title={!canCollapse ? t("cannotCollapse") : isCollapsed ? t("expand") : t("collapse")}
-                        className={`flex-shrink-0 text-[var(--color-text-muted)] transition-colors ${
-                          canCollapse ? "hover:text-[var(--color-text-primary)]" : "cursor-default opacity-40"
-                        }`}
-                      >
-                        <svg
-                          className={`h-3 w-3 transition-transform duration-200 ${isCollapsed ? "-rotate-90" : ""}`}
-                          fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2.5}
-                        >
-                          <path strokeLinecap="round" strokeLinejoin="round" d="M19 9l-7 7-7-7" />
-                        </svg>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => canCollapse && toggleCollapsed(project.id)}
-                        disabled={!canCollapse}
-                        title={!canCollapse ? t("cannotCollapse") : undefined}
-                        className={`flex min-w-0 items-center gap-1 text-left text-sm font-semibold text-[var(--color-text-primary)] transition-colors ${
-                          canCollapse ? "hover:text-[var(--color-text-secondary)]" : "cursor-default"
-                        }`}
-                      >
-                        <span className="truncate">{project.name}</span>
-                        {project.constructionManagerName && (
-                          <span className="flex flex-shrink-0 items-center gap-1 text-[11px] font-normal text-[var(--color-text-muted)]">
-                            <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                              <circle cx="12" cy="8" r="4" />
-                              <path d="M4 20c0-4 3.6-7 8-7s8 3 8 7" />
-                            </svg>
-                            {project.constructionManagerName}
-                          </span>
-                        )}
-                      </button>
-                      <StatusChip
-                        project={project}
-                        status={es}
-                        isOpen={statusPopoverProjectId === project.id}
-                        onToggle={() => setStatusPopoverProjectId(statusPopoverProjectId === project.id ? null : project.id)}
-                        applying={applyingStatusChange}
-                        onTransition={handleStatusTransition}
-                      />
-                    </div>
-                    {!isCollapsed && (
-                      <div className="flex gap-4 items-stretch">
-                        {DAYS.map((day) => renderCell(project.id, day))}
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
-
-            {/* On-hold swimlanes — rendered before sick/vacation. Collapsed to a
-                bare header when empty. A row that still holds people (hold set
-                from the admin page or for a later week never clears them) shows
-                its cells read-only, so nobody assigned to it is invisible. */}
-            {visibleProjects
-              .filter((p) => effectiveStatus(p) === "on_hold")
-              .map((project) => {
-                const es = effectiveStatus(project);
-                const occupied = projectHasAssignments(project.id);
-                return (
-                  <div key={project.id} className="flex flex-col gap-2">
-                    <div className="flex items-center gap-2 py-1">
-                      <span className="flex-shrink-0 text-[var(--color-text-muted)]">
-                        <svg className={`h-3 w-3 ${occupied ? "" : "-rotate-90"}`} fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2.5}>
-                          <path strokeLinecap="round" strokeLinejoin="round" d="M19 9l-7 7-7-7" />
-                        </svg>
-                      </span>
-                      <span className="flex min-w-0 items-center gap-1 text-left text-sm font-semibold text-[var(--color-text-primary)]">
-                        <span className="truncate">{project.name}</span>
-                        {project.constructionManagerName && (
-                          <span className="flex flex-shrink-0 items-center gap-1 text-[11px] font-normal text-[var(--color-text-muted)]">
-                            <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                              <circle cx="12" cy="8" r="4" />
-                              <path d="M4 20c0-4 3.6-7 8-7s8 3 8 7" />
-                            </svg>
-                            {project.constructionManagerName}
-                          </span>
-                        )}
-                      </span>
-                      <StatusChip
-                        project={project}
-                        status={es}
-                        isOpen={statusPopoverProjectId === project.id}
-                        onToggle={() => setStatusPopoverProjectId(statusPopoverProjectId === project.id ? null : project.id)}
-                        applying={applyingStatusChange}
-                        onTransition={handleStatusTransition}
-                      />
-                      {occupied && (
-                        <span className="truncate text-[11px] text-[var(--color-warn-text)]">{t("onHoldStillAssigned")}</span>
-                      )}
-                    </div>
-                    {occupied && (
-                      <div className="flex gap-4 items-stretch">
-                        {DAYS.map((day) => renderCell(project.id, day, { readOnly: true }))}
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
-
-            {/* Sick & Vacation swimlane */}
-            <div className="flex flex-col gap-2 mt-4 pb-4">
-              <button
-                type="button"
-                onClick={() => toggleCollapsed("sick-vacation")}
-                className="flex items-center gap-2 py-1 text-left text-sm font-semibold text-[var(--color-text-secondary)] transition-colors hover:text-[var(--color-text-primary)]"
-              >
-                <svg
-                  className={`h-3 w-3 transition-transform duration-200 ${(collapsedRows ?? new Set()).has("sick-vacation") ? "-rotate-90" : ""}`}
-                  fill="none"
-                  viewBox="0 0 24 24"
-                  stroke="currentColor"
-                  strokeWidth={2.5}
-                >
-                  <path strokeLinecap="round" strokeLinejoin="round" d="M19 9l-7 7-7-7" />
-                </svg>
-                {t("sickVacation")}
-              </button>
-
-              {!(collapsedRows ?? new Set()).has("sick-vacation") && (
-                <div className="flex gap-4 items-stretch">
-                  {DAYS.map((day) => {
-                    const entries = Object.entries(availability)
-                      .map(([key, status]) => {
-                        const parsed = parseAvailabilityKey(key);
-                        if (parsed?.day !== day) return null;
-                        const employee = dbEmployees.find((e) => e.id === parsed.employeeId);
-                        return employee ? { employee, status, dayPart: parsed.dayPart } : null;
-                      })
-                      .filter(
-                        (entry): entry is { employee: Employee; status: AvailabilityStatus; dayPart: DayPart } =>
-                          entry !== null,
-                      );
-
-                    return (
-                      <div
-                        key={day}
-                        className={`w-full lg:min-w-max lg:flex-1 min-h-[60px] rounded-md p-2.5 flex-col gap-2 border border-dashed border-[var(--color-avail-border)] transition-opacity duration-150 ${
-                          day === activeDay ? "flex" : "hidden"
-                        } lg:flex ${isPublicHoliday(day) ? "opacity-50" : ""}`}
-                      >
-                        {entries.map(({ employee, status, dayPart }) => (
-                          <button
-                            key={`${employee.id}-${dayPart}`}
-                            type="button"
-                            onClick={() => clearAvailability(employee.id, day, dayPart)}
-                            title={t("clickToRemoveStatus")}
-                            className={`flex w-full min-w-max cursor-pointer items-center gap-2 rounded-full border p-1.5 text-sm transition-colors hover:border-[var(--color-avail-hover)] ${
-                              dayPart === "pre_lunch"
-                                ? "border-[var(--am-border)] bg-[var(--am-card)]"
-                                : dayPart === "after_lunch"
-                                  ? "border-[var(--pm-border)] bg-[var(--pm-card)]"
-                                  : "border-[var(--color-avail-border)] bg-[var(--color-avail-bg)]"
-                            }`}
-                          >
-                            <div className="h-8 w-8 flex-shrink-0 overflow-hidden rounded-full bg-[var(--color-avatar-bg)]">
-                              {employee.img && (
-                                <img
-                                  src={employee.img}
-                                  alt={employee.name}
-                                  className="h-full w-full object-cover"
-                                />
-                              )}
-                            </div>
-                            <span className="whitespace-nowrap text-xs font-medium text-[var(--color-text-primary)]">
-                              {employee.name}
-                            </span>
-                            {dayPart !== "full_day" && (
-                              <span className="text-[9px] font-semibold uppercase tracking-wider text-[var(--color-text-muted)]">
-                                {dayPart === "pre_lunch" ? t("am") : t("pm")}
-                              </span>
-                            )}
-                            <span className="ml-auto pl-1 text-[var(--color-text-secondary)]">
-                              {status === "sick" ? <SyringeIcon size={16} /> : status === "vacation" ? <PalmTreeIcon size={16} /> : <GraduationCapIcon size={16} />}
-                            </span>
-                          </button>
-                        ))}
-                      </div>
-                    );
-                  })}
+                <div className="gb-workspace">
+                  {view === "sites" && <AvailablePanel open={poolOpen} onClose={() => setPoolOpen(false)} />}
+                  <main className="gb-board" tabIndex={-1}>
+                    {view === "sites" ? <SitesGrid /> : <PeopleGrid />}
+                  </main>
                 </div>
-              )}
-            </div>
-
-          </div>
-        </main>
-
-        {/* Pool wrapper — fly-out side menu lives here, always above the pool */}
-        <div className="relative">
-
-          {/* Fly-out side menu */}
-          <div
-            className="absolute bottom-full right-0 flex items-end pr-4 pb-2 z-30"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="relative flex items-center gap-1" onClick={(e) => e.stopPropagation()}>
-
-              {/* Expanded panel — flies out to the left */}
-              {sideMenuOpen && (
-                <div className="flex items-center gap-1 mr-1">
-                  {/* Copy previous week button — desktop only */}
-                  {previousWeek && (
-                    <button
-                      type="button"
-                      onClick={() => { setSideMenuOpen(false); setCopyWeekModalOpen(true); }}
-                      className="hidden lg:flex h-10 items-center gap-1.5 rounded-lg px-3.5 text-xs font-medium bg-[var(--color-bg-surface)] text-[var(--color-text-secondary)] shadow-md transition-colors hover:bg-[var(--color-border-subtle)] hover:text-[var(--color-text-primary)]"
-                      title={t("copyAssignmentsFrom", { week: previousWeek.label })}
-                    >
-                      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                        <rect x="9" y="9" width="13" height="13" rx="2" ry="2" />
-                        <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
-                      </svg>
-                      {t("copyPrevWeek")}
-                    </button>
-                  )}
-
-                  {/* Filter button */}
-                  <button
-                    type="button"
-                    onClick={() => { setSideMenuOpen(false); setFilterModalOpen(true); }}
-                    className={`flex h-10 items-center gap-1.5 rounded-lg px-3.5 text-xs font-medium shadow-md transition-colors ${
-                      isFilterActive
-                        ? "bg-accent text-white"
-                        : "bg-[var(--color-bg-surface)] text-[var(--color-text-secondary)] hover:bg-[var(--color-border-subtle)] hover:text-[var(--color-text-primary)]"
-                    }`}
-                  >
-                    <FilterIcon size={14} />
-                    {activeFilterLabel ?? t("filter")}
-                  </button>
-
-                  {/* Reset — only when a filter is active */}
-                  {isFilterActive && (
-                    <button
-                      type="button"
-                      onClick={() => { setFilterManagerId(null); setFilterYear(null); }}
-                      title={t("clearFilter")}
-                      className="flex h-10 w-10 flex-shrink-0 items-center justify-center rounded-lg bg-[var(--color-bg-surface)] text-[var(--color-text-secondary)] shadow-md transition-colors hover:bg-[var(--color-border-subtle)] hover:text-[var(--color-text-primary)]"
-                    >
-                      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
-                        <line x1="18" y1="6" x2="6" y2="18" /><line x1="6" y1="6" x2="18" y2="18" />
-                      </svg>
-                    </button>
-                  )}
-                </div>
-              )}
-
-              {/* Toggle handle */}
-              <button
-                type="button"
-                onClick={() => setSideMenuOpen((o) => !o)}
-                title={sideMenuOpen ? t("closeMenu") : t("openMenu")}
-                className={`flex h-10 w-10 flex-shrink-0 items-center justify-center rounded-lg shadow-md transition-colors ${
-                  isFilterActive
-                    ? "bg-accent text-white"
-                    : "bg-[var(--color-border-subtle)] text-[var(--color-text-secondary)] hover:bg-[var(--color-border-muted)] hover:text-[var(--color-text-primary)]"
-                }`}
-              >
-                <svg className="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2.5} strokeLinecap="round" strokeLinejoin="round">
-                  <path d={sideMenuOpen ? "M9 18l6-6-6-6" : "M15 18l-6-6 6-6"} />
-                </svg>
-              </button>
-
-            </div>
-          </div>
-
-          {/* Pool resize handle */}
-          <div
-            className="flex h-5 shrink-0 cursor-ns-resize touch-none items-center justify-center gap-1 border-t-2 border-[var(--color-border-strong)] bg-[var(--color-bg-surface)] transition-colors hover:bg-[var(--color-bg-hover)] group select-none"
-            onPointerDown={handlePoolResizeStart}
-          >
-            {[0, 1, 2].map((i) => (
-              <div key={i} className="h-1 w-1 rounded-full bg-[var(--color-text-muted)] transition-colors group-hover:bg-accent" />
-            ))}
-          </div>
-
-          {/* Pool — always visible at the bottom of the content column, scrolls independently */}
-          <div
-            ref={poolOverlayRef}
-            className="pool-overlay flex flex-col gap-2 bg-[var(--color-bg-page)] px-4 pt-3 pb-4"
-          >
-          <button
-            type="button"
-            onClick={() => toggleCollapsed("pool")}
-            className="flex items-center gap-2 py-1 text-left text-sm font-semibold text-accent transition-colors hover:text-accent/80"
-          >
-            <svg
-              className={`h-3 w-3 flex-shrink-0 transition-transform duration-200 ${(collapsedRows ?? new Set()).has("pool") ? "-rotate-90" : ""}`}
-              fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2.5}
-            >
-              <path strokeLinecap="round" strokeLinejoin="round" d="M19 9l-7 7-7-7" />
-            </svg>
-            {t("pool")}
-          </button>
-          {!(collapsedRows ?? new Set()).has("pool") && <div className="flex gap-4 items-stretch">
-            {DAYS.map((day) => {
-              const fdId = poolFullDayId(day);
-              const hdId = poolHalfDayId(day);
-              const isDimmed = Boolean(draggingDay && day !== draggingDay);
-              const isDraggingFullHere = draggingDay === day && draggingDayPart === "full_day";
-              const isDraggingHalfHere = draggingDay === day && (draggingDayPart === "pre_lunch" || draggingDayPart === "after_lunch");
-              const pubHoliday = isPublicHoliday(day);
-              const hasHalfPoolCards = (assignmentsState[hdId] ?? []).length > 0;
-
-              return (
-                <div
-                  key={day}
-                  className={`w-full lg:min-w-max lg:flex-1 flex flex-col rounded-md border border-dashed transition-opacity duration-150 ${
-                    day === activeDay ? "" : "hidden"
-                  } lg:block ${
-                    isDimmed ? "opacity-30 border-[var(--color-border-subtle)]"
-                    : pubHoliday ? "opacity-50 border-[var(--color-border-subtle)]"
-                    : "border-[var(--color-border-strong)]"
-                  }`}
-                >
-                  <Droppable droppableId={fdId} type={day} isDropDisabled={pubHoliday}>
-                    {(provided, snapshot) => (
-                      <div
-                        ref={provided.innerRef}
-                        {...provided.droppableProps}
-                        className={`flex-1 min-h-[56px] p-2.5 flex flex-col gap-2.5 transition-colors ${
-                          snapshot.isDraggingOver
-                            ? "bg-[var(--color-bg-hover)]"
-                            : isDraggingFullHere
-                              ? "bg-[var(--color-nav-active-bg)]"
-                              : ""
-                        }`}
-                      >
-                        {(assignmentsState[fdId] ?? []).map((entry, index) => (
-                          <EmployeeCard
-                            key={`${entry.employee.id}-${day}-pool`}
-                            employee={entry.employee}
-                            index={index}
-                            draggableId={getDraggableId(entry.employee.id, day, entry.dayPart)}
-                            dayPart={entry.dayPart}
-                            isDragDisabled={pubHoliday}
-                            isOpen={openCardId === getDraggableId(entry.employee.id, day, entry.dayPart)}
-                            onToggle={() => toggleOpenCard(getDraggableId(entry.employee.id, day, entry.dayPart))}
-                            onMarkSick={() => { if (!pubHoliday) markAvailability(entry.employee.id, day, "sick", entry.dayPart); }}
-                            onMarkVacation={() => { if (!pubHoliday) markAvailability(entry.employee.id, day, "vacation", entry.dayPart); }}
-                            onMarkSchool={entry.employee.role === "apprentice" ? () => { if (!pubHoliday) markAvailability(entry.employee.id, day, "school", entry.dayPart); } : undefined}
-                            onAssignToSite={pubHoliday ? undefined : (anchor) => {
-                              setOpenCardId(null);
-                              setSitePickerFor({ employeeId: entry.employee.id, day, sourceCellId: fdId, dayPart: entry.dayPart, ...anchor });
-                            }}
-                            commentCount={commentCounts[commentKey(entry.employee.id, day)] ?? 0}
-                            onOpenComments={() => { setOpenCardId(null); setCommentsFor({ employeeId: entry.employee.id, day }); }}
-                          />
-                        ))}
-                        {provided.placeholder}
-                      </div>
-                    )}
-                  </Droppable>
-
-                  {/* Half-day pool cards — own droppable, type-matched to the AM/PM
-                      project columns (not the full-day cell above) so a half-day
-                      card can be dragged directly in and out. */}
-                  {hasHalfPoolCards && <div className="half-day-divider mx-2.5" />}
-                  <Droppable droppableId={hdId} type={`${day}-half`} isDropDisabled={pubHoliday}>
-                    {(provided, snapshot) => (
-                      <div
-                        ref={provided.innerRef}
-                        {...provided.droppableProps}
-                        className={`p-2.5 flex flex-col gap-2.5 transition-colors ${hasHalfPoolCards || snapshot.isDraggingOver ? "min-h-[40px]" : ""} ${
-                          snapshot.isDraggingOver
-                            ? "bg-[var(--color-bg-hover)]"
-                            : isDraggingHalfHere
-                              ? "bg-[var(--color-nav-active-bg)]"
-                              : ""
-                        }`}
-                      >
-                        {(assignmentsState[hdId] ?? []).map((entry, index) => (
-                          <EmployeeCard
-                            key={`${entry.employee.id}-${day}-${entry.dayPart}-pool`}
-                            employee={entry.employee}
-                            index={index}
-                            draggableId={getDraggableId(entry.employee.id, day, entry.dayPart)}
-                            dayPart={entry.dayPart}
-                            isDragDisabled={pubHoliday}
-                            isOpen={openCardId === getDraggableId(entry.employee.id, day, entry.dayPart)}
-                            onToggle={() => toggleOpenCard(getDraggableId(entry.employee.id, day, entry.dayPart))}
-                            onMarkSick={() => { if (!pubHoliday) markAvailability(entry.employee.id, day, "sick", entry.dayPart); }}
-                            onMarkVacation={() => { if (!pubHoliday) markAvailability(entry.employee.id, day, "vacation", entry.dayPart); }}
-                            onMarkSchool={entry.employee.role === "apprentice" ? () => { if (!pubHoliday) markAvailability(entry.employee.id, day, "school", entry.dayPart); } : undefined}
-                            onMergeDay={() => mergeDay(entry.employee.id, day, hdId)}
-                            onAssignToSite={pubHoliday ? undefined : (anchor) => {
-                              setOpenCardId(null);
-                              setSitePickerFor({ employeeId: entry.employee.id, day, sourceCellId: hdId, dayPart: entry.dayPart, ...anchor });
-                            }}
-                            commentCount={commentCounts[commentKey(entry.employee.id, day)] ?? 0}
-                            onOpenComments={() => { setOpenCardId(null); setCommentsFor({ employeeId: entry.employee.id, day }); }}
-                          />
-                        ))}
-                        {provided.placeholder}
-                      </div>
-                    )}
-                  </Droppable>
-                </div>
-              );
-            })}
-          </div>}
-        </div>{/* end pool */}
-        </div>{/* end pool wrapper */}
-
+              </div>
+            </DragDropContext>
+          )}
+        </div>
       </div>
-    </div>
 
-    {/* Sync status badge — shows unsent edits so they're never silently lost */}
-    {(syncPending > 0 || justSaved) && (
-      <div
-        className={`fixed bottom-4 right-4 z-[95] flex items-center gap-2 rounded-full px-3.5 py-2 text-xs font-semibold shadow-xl transition-colors ${
-          syncPending === 0
-            ? "bg-[var(--color-bg-overlay)] text-[var(--color-text-secondary)]"
-            : syncStatus === "retrying"
-              ? "bg-red-600 text-white"
-              : "bg-[var(--color-bg-overlay)] text-[var(--color-text-secondary)]"
-        }`}
-      >
-        {syncPending === 0
-          ? t("syncSaved")
-          : syncStatus === "retrying"
-            ? t("syncRetrying", { count: syncPending, attempt: syncAttempt })
-            : t("syncSaving", { count: syncPending })}
+      <div className={`gb-layer ${selection.size ? "selecting" : ""} ${isPhone ? "phone" : ""}`}>
+        {selection.size > 0 && !isPhone && (
+          <div className="gb-selbar" role="status">
+            <b>{t("selectedCount", { count: selection.size })}</b>
+            <span>{t("selectionHint")}</span>
+            <label><input type="checkbox" checked={wholeWeek} onChange={(e) => setWholeWeek(e.target.checked)} />{t("wholeWeek")}</label>
+            <button type="button" className="gb-btn" onClick={() => setSelection(new Set())}>{t("clearSelection")}</button>
+          </div>
+        )}
+        {toast && (
+          <div className="gb-toast" role="status" aria-live="polite" key={toast.id}>
+            <span>{toast.message}</span>
+            {toast.undo && <button type="button" onClick={undo}>{t("undo")}</button>}
+          </div>
+        )}
+        {(syncPending > 0 || justSaved) && (
+          <div className={`gb-sync ${syncPending > 0 && syncStatus === "retrying" ? "retrying" : ""}`}>
+            {syncPending === 0
+              ? t("syncSaved")
+              : syncStatus === "retrying"
+                ? t("syncRetrying", { count: syncPending, attempt: syncAttempt })
+                : t("syncSaving", { count: syncPending })}
+          </div>
+        )}
+        <BoardPopover />
+        {paletteOpen && <CommandPalette onClose={() => setPaletteOpen(false)} onJump={jump} />}
       </div>
-    )}
 
-    {/* Site picker — fixed overlay, pops up above the "assign to site" button */}
-    <SitePickerPopover
-      sitePickerFor={sitePickerFor}
-      projects={dbProjects.filter((p) => effectiveStatus(p) !== "on_hold")}
-      onAssign={assignToSite}
-      onSendToPool={sendToPool}
-    />
-
-    {/* Comments dialog */}
-    <CommentsDialog
-      commentsFor={commentsFor}
-      employeeName={dbEmployees.find((e) => e.id === commentsFor?.employeeId)?.name ?? ""}
-      commentsList={commentsList}
-      commentDraft={commentDraft}
-      onDraftChange={setCommentDraft}
-      commentSaving={commentSaving}
-      commentError={commentError}
-      locale={locale}
-      onClose={closeComments}
-      onSubmit={submitComment}
-      onRemove={removeComment}
-    />
-
-    {/* Copy previous week confirmation modal */}
-    <CopyWeekModal
-      open={copyWeekModalOpen}
-      previousWeek={previousWeek}
-      selectedWeekLabel={selectedWeek.label}
-      targetWeekHasAssignments={targetWeekHasAssignments}
-      onClose={() => setCopyWeekModalOpen(false)}
-      onConfirm={() => void copyPreviousWeek()}
-    />
-
-    {/* Site-selective day copy — replaces the old unconditional overwrite-confirm modal */}
-    <SiteCopyDialog
-      dialog={siteCopyDialog}
-      result={siteCopyResult}
-      projects={visibleProjects}
-      dayLabel={dayLabel}
-      projectDayCount={projectDayCount}
-      onConfirm={confirmSiteCopy}
-      onClose={closeSiteCopyDialog}
-    />
-
-    {/* Per-site day copy — small control on each site's day cell */}
-    <SiteDayCopyPopover
-      target={siteDayCopyFor}
-      confirm={siteDayCopyConfirm}
-      result={siteDayCopyResult}
-      dayLabel={dayLabel}
-      projectDayCount={projectDayCount}
-      onPickDay={requestSiteDayCopy}
-      onConfirm={copySiteDay}
-      onCancelConfirm={() => setSiteDayCopyConfirm(null)}
-      onCloseResult={closeSiteDayCopy}
-    />
-
-    {/* Filter modal */}
-    <FilterModal
-      open={filterModalOpen}
-      managersWithSites={managersWithSites}
-      pendingManagerId={pendingManagerId}
-      onSelectManager={setPendingManagerId}
-      years={years}
-      pendingYear={pendingYear}
-      onSelectYear={setPendingYear}
-      onApply={() => { setFilterManagerId(pendingManagerId); setFilterYear(pendingYear); setFilterModalOpen(false); }}
-      onClearAll={() => { setPendingManagerId(null); setPendingYear(null); }}
-      onClose={() => setFilterModalOpen(false)}
-    />
-
-    {/* On-hold confirmation modal — warns that assignments will be removed */}
-    <HoldConfirmModal
-      transition={holdingTransition}
-      projectName={dbProjects.find((p) => p.id === holdingTransition?.projectId)?.name}
-      applying={applyingStatusChange}
-      onCancel={() => setHoldingTransition(null)}
-      onConfirm={() => void handleConfirmHold()}
-    />
-
-    {/* Complete site confirmation modal */}
-    <CompleteConfirmModal
-      transition={completingTransition}
-      projectName={dbProjects.find((p) => p.id === completingTransition?.projectId)?.name}
-      applying={applyingStatusChange}
-      onCancel={() => setCompletingTransition(null)}
-      onConfirm={() => void handleConfirmComplete()}
-    />
-
-    <PastWeekModal
-      open={showPastWeekModal}
-      onConfirm={() => executePending(false)}
-      onMute={() => executePending(true)}
-      onCancel={() => { setShowPastWeekModal(false); setPendingAction(null); }}
-    />
-
-  </DragDropContext>
+      <CopyWeekModal
+        open={copyWeekModalOpen}
+        previousWeek={previousWeek}
+        selectedWeekLabel={selectedWeek.label}
+        targetWeekHasAssignments={targetWeekHasAssignments}
+        onClose={() => setCopyWeekModalOpen(false)}
+        onConfirm={() => void copyPreviousWeek()}
+      />
+      <SiteCopyDialog
+        dialog={siteCopyDialog}
+        result={siteCopyResult}
+        projects={visibleProjects}
+        dayLabel={(day) => dayLong(day as DayName)}
+        projectDayCount={projectDayCount}
+        onConfirm={confirmSiteCopy}
+        onClose={closeSiteCopyDialog}
+      />
+      <SiteDayCopyPopover
+        target={siteDayCopyFor}
+        confirm={siteDayCopyConfirm}
+        result={siteDayCopyResult}
+        dayLabel={(day) => dayLong(day as DayName)}
+        projectDayCount={projectDayCount}
+        onPickDay={requestSiteDayCopy}
+        onConfirm={copySiteDay}
+        onCancelConfirm={() => setSiteDayCopyConfirm(null)}
+        onCloseResult={closeSiteDayCopy}
+      />
+      <FilterModal
+        open={filterModalOpen}
+        managersWithSites={managersWithSites}
+        pendingManagerId={pendingManagerId}
+        onSelectManager={setPendingManagerId}
+        years={years}
+        pendingYear={pendingYear}
+        onSelectYear={setPendingYear}
+        onApply={() => { applyFilter(pendingManagerId, pendingYear); setFilterModalOpen(false); }}
+        onClearAll={() => { setPendingManagerId(null); setPendingYear(null); }}
+        onClose={() => setFilterModalOpen(false)}
+      />
+      <HoldConfirmModal
+        transition={holdingTransition}
+        projectName={projectById.get(holdingTransition?.projectId ?? "")?.name}
+        applying={applyingStatusChange}
+        onCancel={() => setHoldingTransition(null)}
+        onConfirm={() => void handleConfirmHold()}
+      />
+      <CompleteConfirmModal
+        transition={completingTransition}
+        projectName={projectById.get(completingTransition?.projectId ?? "")?.name}
+        applying={applyingStatusChange}
+        onCancel={() => setCompletingTransition(null)}
+        onConfirm={() => void handleConfirmComplete()}
+      />
+      <PastWeekModal
+        open={showPastWeekModal}
+        onConfirm={() => executePending(false)}
+        onMute={() => executePending(true)}
+        onCancel={() => { setShowPastWeekModal(false); setPendingAction(null); }}
+      />
+    </BoardContext.Provider>
   );
 }

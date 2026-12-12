@@ -269,6 +269,48 @@ export async function clearAvailability(
   }
 }
 
+export type EmployeeDayState = {
+  assignments: Array<{ dayPart: DayPart; projectId: string }>;
+  absences: Array<{ dayPart: DayPart; status: "sick" | "vacation" | "school" }>;
+};
+
+/**
+ * Put one employee's day back to an exact earlier state — the server half of
+ * the board's undo. Everything recorded for the employee on that date
+ * (assignments of any dayPart, absences of any dayPart) is replaced by
+ * `state`, so the result doesn't depend on which edits happened in between.
+ */
+export async function restoreEmployeeDay(
+  database: BoardMutationDb,
+  employeeId: string,
+  dateIso: string,
+  weekId: string,
+  state: EmployeeDayState,
+) {
+  const date = new Date(dateIso);
+  try {
+    await database.assignment.deleteMany({ where: { employeeId, date } });
+    await database.availability.deleteMany({ where: { employeeId, date } });
+    if (state.assignments.length > 0) {
+      await database.assignment.createMany({
+        data: state.assignments.map((a) => ({ employeeId, projectId: a.projectId, date, weekId, dayPart: a.dayPart })),
+        skipDuplicates: true,
+      });
+    }
+    for (const a of state.absences) {
+      await database.availability.upsert({
+        where: { employeeId_date_dayPart: { employeeId, date, dayPart: a.dayPart } },
+        update: { status: a.status, weekId },
+        create: { employeeId, date, weekId, status: a.status, dayPart: a.dayPart },
+      });
+    }
+    return { success: true };
+  } catch (err) {
+    console.error("[boardMutations:restoreEmployeeDay]", { employeeId, dateIso, weekId }, err);
+    throw err;
+  }
+}
+
 /**
  * Copy all project assignments from one week into another.
  * Dates are remapped by day-of-week (source Monday → target Monday, etc.).

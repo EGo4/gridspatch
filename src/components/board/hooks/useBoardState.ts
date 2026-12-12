@@ -1,16 +1,18 @@
 // src/components/board/hooks/useBoardState.ts
 //
 // The assignment map itself: the DB-to-state rebuild effect, and every
-// handler that mutates a cell (assign to site, split, merge, drag-and-drop).
+// handler that mutates a cell (assign to site, back to pool, split, merge).
+// Drag-and-drop end handling lives in BoardClient, which routes a drop
+// through the same handlers as the menus (and so through undo).
 //
 // assignmentsState is touched by nearly every board feature, so its raw
 // useState lives in BoardClient (not here) and is passed in — the same way
 // useAvailability/useHolidays/useCopy receive it. What this hook actually
 // owns is the rebuild effect and the mutation handlers around it.
 //
-// The rebuild effect also seeds availability/commentCounts/collapsedRows,
-// which belong to other hooks/state. That's not a layering violation so
-// much as an unavoidable fact: all four are one atomic "resync from fresh
+// The rebuild effect also seeds availability/commentCounts, which belong to
+// other hooks/state. That's not a layering violation so much as an
+// unavoidable fact: all three are one atomic "resync from fresh
 // server props" operation gated by the same syncPendingRef/skippedRebuildRef
 // guard, so splitting the guard across independent effects would risk the
 // exact optimistic-state-clobbering bug this guard exists to prevent.
@@ -19,8 +21,6 @@ import { useEffect, useState } from "react";
 import {
   getDayFromDroppableId,
   getProjectIdFromDroppableId,
-  getDayPartFromDroppableId,
-  isPoolHalfDroppableId,
   parseFromDraggableId,
   fullDayDroppableId,
   preLunchDroppableId,
@@ -35,10 +35,7 @@ import { DAYS, type DayName } from "~/lib/constants";
 import { getDayNameFromDate } from "~/lib/week";
 import { updateAssignment, splitAssignment, mergeAssignment } from "~/server/actions/board";
 import type { Assignment, Availability, BoardWeek, DayPart, Employee, Project } from "~/types";
-import type { SitePickerTarget } from "../types";
-import type { DragStart, DropResult } from "@hello-pangea/dnd";
-
-const COLLAPSED_LS_KEY = "gridspatch:collapsed-rows";
+import type { DragStart } from "@hello-pangea/dnd";
 
 type UseBoardStateArgs = {
   dbProjects: Project[];
@@ -46,22 +43,15 @@ type UseBoardStateArgs = {
   dbAssignments: Assignment[];
   dbAvailability: Availability[];
   dbCommentCounts: Record<string, number>;
-  /** Effective status per project for the selected week (stale `Project.status` is not). */
-  weekStatusMap: Record<string, string>;
   selectedWeek: BoardWeek;
   weekDates: Record<DayName, string>;
   enqueue: (label: string, run: () => Promise<unknown>) => void;
   confirmPastEdit: (action: () => void | Promise<void>) => void;
   syncPendingRef: React.MutableRefObject<number>;
   skippedRebuildRef: React.MutableRefObject<boolean>;
-  assignmentsState: Record<string, EmployeeEntry[]>;
   setAssignmentsState: React.Dispatch<React.SetStateAction<Record<string, EmployeeEntry[]>>>;
   setAvailability: React.Dispatch<React.SetStateAction<Record<string, AvailabilityStatus>>>;
   setCommentCounts: React.Dispatch<React.SetStateAction<Record<string, number>>>;
-  setCollapsedRows: React.Dispatch<React.SetStateAction<Set<string> | null>>;
-  openCardId: string | null;
-  setOpenCardId: React.Dispatch<React.SetStateAction<string | null>>;
-  setSitePickerFor: React.Dispatch<React.SetStateAction<SitePickerTarget | null>>;
 };
 
 export function useBoardState({
@@ -70,20 +60,15 @@ export function useBoardState({
   dbAssignments,
   dbAvailability,
   dbCommentCounts,
-  weekStatusMap,
   selectedWeek,
   weekDates,
   enqueue,
   confirmPastEdit,
   syncPendingRef,
   skippedRebuildRef,
-  assignmentsState,
   setAssignmentsState,
   setAvailability,
   setCommentCounts,
-  setCollapsedRows,
-  setOpenCardId,
-  setSitePickerFor,
 }: UseBoardStateArgs) {
   const [isLoaded, setIsLoaded] = useState(false);
   const [draggingDay, setDraggingDay] = useState<string | null>(null);
@@ -99,10 +84,7 @@ export function useBoardState({
     const employee = dbEmployees.find((e) => e.id === employeeId);
     if (!employee) return;
     // Picking the site the employee is already on is a no-op.
-    if (getProjectIdFromDroppableId(sourceCellId) === projectId) {
-      setSitePickerFor(null);
-      return;
-    }
+    if (getProjectIdFromDroppableId(sourceCellId) === projectId) return;
     confirmPastEdit(() => {
       const targetId =
         dayPart === "pre_lunch"
@@ -118,10 +100,6 @@ export function useBoardState({
         next[targetId] = [...(next[targetId] ?? []), { employee, dayPart }];
         return next;
       });
-      // A stored collapse flag on the target row is dropped by the single
-      // occupied-row effect in BoardClient, which covers every assign path.
-      setSitePickerFor(null);
-      setOpenCardId(null);
       const dateIso = weekDates[day as DayName];
       if (dateIso) {
         const weekId = selectedWeek.id;
@@ -152,8 +130,6 @@ export function useBoardState({
         withSourceRemoved[targetId] = [...(withSourceRemoved[targetId] ?? []), { employee, dayPart: "full_day" }];
         return withSourceRemoved;
       });
-      setSitePickerFor(null);
-      setOpenCardId(null);
       const dateIso = weekDates[day as DayName];
       if (dateIso) {
         const weekId = selectedWeek.id;
@@ -270,19 +246,6 @@ export function useBoardState({
     setAssignmentsState(state);
     setCommentCounts(dbCommentCounts);
     setIsLoaded(true);
-
-    // Initialise collapsed rows from localStorage once; don't reset on week navigation.
-    setCollapsedRows((prev) => {
-      if (prev !== null) return prev;
-      const stored = localStorage.getItem(COLLAPSED_LS_KEY);
-      if (stored) {
-        try { return new Set(JSON.parse(stored) as string[]); } catch { /* ignore */ }
-      }
-      // Default: sick-vacation section + all on-hold projects start collapsed.
-      const defaults = new Set(["sick-vacation"]);
-      dbProjects.forEach((p) => { if ((weekStatusMap[p.id] ?? p.status) === "on_hold") defaults.add(p.id); });
-      return defaults;
-    });
     // eslint-disable-next-line react-hooks/exhaustive-deps -- syncPending is read via ref on purpose: the queue draining must not trigger a rebuild from stale server props
   }, [dbProjects, dbEmployees, dbAssignments, dbAvailability, dbCommentCounts, selectedWeek.startDateIso]);
 
@@ -306,7 +269,6 @@ export function useBoardState({
         next[postId] = [...(next[postId] ?? []), { employee, dayPart: "after_lunch" }];
         return next;
       });
-      setOpenCardId(null);
       const dateIso = weekDates[day as DayName];
       if (dateIso) {
         const weekId = selectedWeek.id;
@@ -333,7 +295,6 @@ export function useBoardState({
         next[fdId] = [...(next[fdId] ?? []), { employee, dayPart: "full_day" }];
         return next;
       });
-      setOpenCardId(null);
       const dateIso = weekDates[day as DayName];
       if (dateIso) {
         const weekId = selectedWeek.id;
@@ -342,70 +303,16 @@ export function useBoardState({
     });
   };
 
-  // ── Drag and drop ─────────────────────────────────────────────────────────
+  // ── Drag state (drives the dimming of other days while dragging) ──────────
 
   const onDragStart = (start: DragStart) => {
     setDraggingDay(getDayFromDroppableId(start.source.droppableId) || null);
     setDraggingDayPart(parseFromDraggableId(start.draggableId).dayPart);
-    setOpenCardId(null);
   };
 
-  const onDragEnd = (result: DropResult) => {
+  const clearDragging = () => {
     setDraggingDay(null);
     setDraggingDayPart(null);
-    const { source, destination, draggableId } = result;
-    if (!destination) return;
-
-    const sourceDay = getDayFromDroppableId(source.droppableId);
-    const destinationDay = getDayFromDroppableId(destination.droppableId);
-    if (!sourceDay || !destinationDay || sourceDay !== destinationDay) return;
-
-    const sourceList = [...(assignmentsState[source.droppableId] ?? [])];
-    const [removed] = sourceList.splice(source.index, 1);
-    if (!removed) return;
-
-    if (source.droppableId === destination.droppableId) {
-      const reordered = [...sourceList];
-      reordered.splice(destination.index, 0, removed);
-      confirmPastEdit(() => {
-        setAssignmentsState((prev) => ({ ...prev, [source.droppableId]: reordered }));
-      });
-      return;
-    }
-
-    // The pool's half-day droppable holds both AM and PM cards at once, so
-    // (unlike every other droppable) its own id can't dictate a dayPart —
-    // a card dropped there keeps whatever half it was dragged as.
-    const droppingIntoHalfPool = isPoolHalfDroppableId(destination.droppableId);
-    const destDayPart = droppingIntoHalfPool
-      ? parseFromDraggableId(draggableId).dayPart
-      : getDayPartFromDroppableId(destination.droppableId);
-
-    const { employeeId, dayPart: sourceDayPart } = parseFromDraggableId(draggableId);
-    const targetProjectId = getProjectIdFromDroppableId(destination.droppableId);
-    const targetDateIso = weekDates[destinationDay as DayName];
-
-    confirmPastEdit(() => {
-      setAssignmentsState((prev) => {
-        const withSourceRemoved = { ...prev, [source.droppableId]: sourceList };
-        if (droppingIntoHalfPool && (destDayPart === "pre_lunch" || destDayPart === "after_lunch")) {
-          // Merges with the sibling half if it's already a free pool card.
-          return addHalfToPool(withSourceRemoved, destinationDay, removed.employee, destDayPart);
-        }
-        const destList = [...(withSourceRemoved[destination.droppableId] ?? [])];
-        destList.splice(destination.index, 0, { ...removed, dayPart: destDayPart });
-        return { ...withSourceRemoved, [destination.droppableId]: destList };
-      });
-      if (targetDateIso) {
-        const weekId = selectedWeek.id;
-        // Two ops for a half-day move must land in this order; the serial queue
-        // guarantees that without needing to await here.
-        if (sourceDayPart !== destDayPart && sourceDayPart !== "full_day") {
-          enqueue("updateAssignment:clearHalf", () => updateAssignment(employeeId, null, targetDateIso, weekId, sourceDayPart));
-        }
-        enqueue("updateAssignment", () => updateAssignment(employeeId, targetProjectId, targetDateIso, weekId, destDayPart));
-      }
-    });
   };
 
   return {
@@ -417,6 +324,6 @@ export function useBoardState({
     splitDay,
     mergeDay,
     onDragStart,
-    onDragEnd,
+    clearDragging,
   };
 }

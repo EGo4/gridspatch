@@ -1,9 +1,10 @@
 @import "tailwindcss";
+@import "./board.css";
 
 /* ── Viewport lock ───────────────────────────────────────────────────────────── */
 /*
  * Prevent the document body from ever showing a scrollbar.
- * All scrolling is handled by internal scroll containers (main, pool-overlay).
+ * All scrolling is handled by internal scroll containers (the board grid, side panels).
  */
 html,
 body {
@@ -46,19 +47,8 @@ html {
   font-size: calc(16px * var(--ui-scale, 1));
 }
 
-/* ── Pool overlay constants ──────────────────────────────────────────────────── */
 :root {
-  --pool-max-height: 25vh;
   --ui-scale: 1;
-}
-
-/*
- * Pool sits at the bottom of the flex-column content area (sibling of main).
- */
-.pool-overlay {
-  flex-shrink: 0;
-  max-height: var(--pool-max-height);
-  overflow-y: auto;
 }
 
 /* ── Theme tokens ─────────────────────────────────────────────────────────────
@@ -180,6 +170,18 @@ html {
   --color-danger-bg:      #2c1a1a;
   --color-danger-text:    #f87171;
   --color-danger-hover:   #fca5a5;
+
+  /* Absence colours (chips, pills, buttons) */
+  --color-sick-bg:        #4e2e2e;
+  --color-sick-txt:       #fca5a5;
+  --color-vacation-bg:    #4a3d1a;
+  --color-vacation-txt:   #fcd34d;
+  --color-school-bg:      #2a2350;
+  --color-school-txt:     #c4b5fd;
+  /* Accent as text on dark surfaces */
+  --color-accent-text:    color-mix(in srgb, var(--color-accent) 55%, white);
+  --shadow-pop:           0 14px 36px rgba(0, 0, 0, 0.5);
+  --color-scrim:          rgba(10, 10, 14, 0.55);
 }
 
 /* Light theme */
@@ -288,6 +290,18 @@ html {
   --color-danger-bg:      #fee2e2;
   --color-danger-text:    #dc2626;
   --color-danger-hover:   #b91c1c;
+
+  /* Absence colours (chips, pills, buttons) */
+  --color-sick-bg:        #fee2e2;
+  --color-sick-txt:       #b91c1c;
+  --color-vacation-bg:    #fef3c7;
+  --color-vacation-txt:   #92400e;
+  --color-school-bg:      #ede9fe;
+  --color-school-txt:     #6d28d9;
+  /* Accent as text on light surfaces */
+  --color-accent-text:    color-mix(in srgb, var(--color-accent) 80%, black);
+  --shadow-pop:           0 14px 36px rgba(17, 24, 39, 0.16);
+  --color-scrim:          rgba(17, 24, 39, 0.3);
 }
 
 /* ── AM / PM colour tokens ─────────────────────────────────────────────────── */
@@ -309,6 +323,8 @@ html {
   --pm-zone-active: color-mix(in srgb, var(--pm-hue) 26%, black);
   --pm-card:        color-mix(in srgb, var(--pm-hue) 22%, black);
   --pm-border:      color-mix(in srgb, var(--pm-hue) 30%, black);
+  --am-text:        color-mix(in srgb, var(--am-hue) 80%, white);
+  --pm-text:        color-mix(in srgb, var(--pm-hue) 75%, white);
 }
 
 [data-theme="light"] {
@@ -323,394 +339,14 @@ html {
   --pm-zone-active: color-mix(in srgb, var(--pm-hue) 18%, white);
   --pm-card:        color-mix(in srgb, var(--pm-hue) 12%, white);
   --pm-border:      color-mix(in srgb, var(--pm-hue) 25%, white);
+  --am-text:        color-mix(in srgb, var(--am-hue) 70%, black);
+  --pm-text:        color-mix(in srgb, var(--pm-hue) 70%, black);
 }
 
-/* ── Employee card fly-out buttons ─────────────────────────────────────────── */
-.fly-btn {
-  position: absolute;
-  top: 50%;
-  width: 2.25rem;
-  height: 2.25rem;
-  border-radius: 9999px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  pointer-events: none;
-  opacity: 0;
-}
-
-.fly-btn-sick {
-  right: 44px;
-  background-color: var(--color-fly-sick);
-  transform: translateY(-50%) scale(0);
-  transition: transform 0.2s cubic-bezier(0.34, 1.56, 0.64, 1), opacity 0.15s ease;
-  transition-delay: 50ms;
-}
-
-.fly-btn-sick:hover {
-  background-color: var(--color-fly-sick-hover);
-}
-
-.fly-btn-vacation {
-  right: 4px;
-  background-color: var(--color-fly-vacation);
-  transform: translateY(-50%) scale(0);
-  transition: transform 0.25s cubic-bezier(0.34, 1.56, 0.64, 1), opacity 0.15s ease;
-}
-
-.fly-btn-vacation:hover {
-  background-color: var(--color-fly-vacation-hover);
-}
-
-/*
- * Assign-to-site (→) — pool cards only, third from right:
- *   right: 44 + 36 + 4 = 84 px
- */
-.fly-btn-assign-site {
-  right: 84px;
-  background-color: var(--color-fly-assign);
-  transform: translateY(-50%) scale(0);
-  transition: transform 0.3s cubic-bezier(0.34, 1.56, 0.64, 1), opacity 0.15s ease;
-  transition-delay: 100ms;
-}
-
-.fly-btn-assign-site:hover {
-  background-color: var(--color-fly-assign-hover);
-}
-
-.card-open .fly-btn-assign-site {
-  transform: translateY(-50%) scale(1);
-  opacity: 1;
-  pointer-events: auto;
-}
-
-/*
- * Assign-to-site (→) on full-day project cells — shares the card with the
- * split button, so it needs its own slot, fourth from right:
- *   right: 44 + 36 + 4 + 40 = 124 px
- */
-.fly-btn-assign-site-fullday {
-  right: 124px;
-  background-color: var(--color-fly-assign);
-  transform: translateY(-50%) scale(0);
-  transition: transform 0.3s cubic-bezier(0.34, 1.56, 0.64, 1), opacity 0.15s ease;
-  transition-delay: 150ms;
-}
-
-.fly-btn-assign-site-fullday:hover {
-  background-color: var(--color-fly-assign-hover);
-}
-
-.card-open .fly-btn-assign-site-fullday {
-  transform: translateY(-50%) scale(1);
-  opacity: 1;
-  pointer-events: auto;
-}
-
-/*
- * Comments (💬) on full-day cards — sits after whichever of assign/split
- * occupy the closer slots:
- *   no split:   right: 84 + 40 = 124px
- *   with split: right: 124 + 40 = 164px
- */
-.fly-btn-comment-fullday {
-  right: 124px;
-  background-color: var(--color-fly-comment);
-  transform: translateY(-50%) scale(0);
-  transition: transform 0.3s cubic-bezier(0.34, 1.56, 0.64, 1), opacity 0.15s ease;
-  transition-delay: 150ms;
-}
-
-.fly-btn-comment-fullday-split {
-  right: 164px;
-  background-color: var(--color-fly-comment);
-  transform: translateY(-50%) scale(0);
-  transition: transform 0.3s cubic-bezier(0.34, 1.56, 0.64, 1), opacity 0.15s ease;
-  transition-delay: 200ms;
-}
-
-.fly-btn-comment-fullday:hover,
-.fly-btn-comment-fullday-split:hover {
-  background-color: var(--color-fly-comment-hover);
-}
-
-.card-open .fly-btn-comment-fullday,
-.card-open .fly-btn-comment-fullday-split {
-  transform: translateY(-50%) scale(1);
-  opacity: 1;
-  pointer-events: auto;
-}
-
-/*
- * School (🎓) on full-day cards — apprentice-only, so it never displaces an
- * existing button; it just sits one slot beyond whichever comment slot is
- * already occupied: right: 124 + 40 = 164px (no split) or 164 + 40 = 204px
- * (with split, since assign-site-fullday/comment-fullday shift out by 40px).
- */
-.fly-btn-school-fullday {
-  right: 164px;
-  background-color: var(--color-fly-school);
-  transform: translateY(-50%) scale(0);
-  transition: transform 0.3s cubic-bezier(0.34, 1.56, 0.64, 1), opacity 0.15s ease;
-  transition-delay: 200ms;
-}
-
-.fly-btn-school-fullday-split {
-  right: 204px;
-  background-color: var(--color-fly-school);
-  transform: translateY(-50%) scale(0);
-  transition: transform 0.3s cubic-bezier(0.34, 1.56, 0.64, 1), opacity 0.15s ease;
-  transition-delay: 250ms;
-}
-
-.fly-btn-school-fullday:hover,
-.fly-btn-school-fullday-split:hover {
-  background-color: var(--color-fly-school-hover);
-}
-
-.card-open .fly-btn-school-fullday,
-.card-open .fly-btn-school-fullday-split {
-  transform: translateY(-50%) scale(1);
-  opacity: 1;
-  pointer-events: auto;
-}
-
-/*
- * Split (✂) — third from right:
- *   right: 44 + 36 + 4 = 84 px
- */
-.fly-btn-split {
-  right: 84px;
-  background-color: var(--color-fly-split);
-  transform: translateY(-50%) scale(0);
-  transition: transform 0.3s cubic-bezier(0.34, 1.56, 0.64, 1), opacity 0.15s ease;
-  transition-delay: 100ms;
-}
-
-.fly-btn-split:hover {
-  background-color: var(--color-fly-split-hover);
-}
-
-/*
- * Merge (↩) — on half-day cards only, single button at right: 4px.
- */
-.fly-btn-merge {
-  right: 4px;
-  background-color: var(--color-fly-merge);
-  transform: translateY(-50%) scale(0);
-  transition: transform 0.2s cubic-bezier(0.34, 1.56, 0.64, 1), opacity 0.15s ease;
-}
-
-.fly-btn-merge:hover {
-  background-color: var(--color-fly-merge-hover);
-}
-
-/*
- * Half-day card slot order, right to left: merge(4), vacation(44), sick(84),
- * assign-site(124), comments(164) — merge stays innermost since it's the
- * most-reached-for action; vacation/sick occupy the same two nearest slots
- * full-day cards give them, just after merge instead of first.
- */
-.fly-btn-vacation-half {
-  right: 44px;
-  background-color: var(--color-fly-vacation);
-  transform: translateY(-50%) scale(0);
-  transition: transform 0.25s cubic-bezier(0.34, 1.56, 0.64, 1), opacity 0.15s ease;
-  transition-delay: 50ms;
-}
-
-.fly-btn-vacation-half:hover {
-  background-color: var(--color-fly-vacation-hover);
-}
-
-.fly-btn-sick-half {
-  right: 84px;
-  background-color: var(--color-fly-sick);
-  transform: translateY(-50%) scale(0);
-  transition: transform 0.3s cubic-bezier(0.34, 1.56, 0.64, 1), opacity 0.15s ease;
-  transition-delay: 100ms;
-}
-
-.fly-btn-sick-half:hover {
-  background-color: var(--color-fly-sick-hover);
-}
-
-/*
- * Assign-to-site (→) on half-day cards — fourth from right:
- *   right: 4 + 36 + 4 + 36 + 4 + 36 + 4 = 124px
- */
-.fly-btn-assign-site-half {
-  right: 124px;
-  background-color: var(--color-fly-assign);
-  transform: translateY(-50%) scale(0);
-  transition: transform 0.3s cubic-bezier(0.34, 1.56, 0.64, 1), opacity 0.15s ease;
-  transition-delay: 150ms;
-}
-
-.fly-btn-assign-site-half:hover {
-  background-color: var(--color-fly-assign-hover);
-}
-
-/*
- * Comments (💬) on half-day cards — fifth from right, after merge/vacation/sick/assign:
- *   right: 124 + 40 = 164px
- */
-.fly-btn-comment-half {
-  right: 164px;
-  background-color: var(--color-fly-comment);
-  transform: translateY(-50%) scale(0);
-  transition: transform 0.3s cubic-bezier(0.34, 1.56, 0.64, 1), opacity 0.15s ease;
-  transition-delay: 200ms;
-}
-
-.fly-btn-comment-half:hover {
-  background-color: var(--color-fly-comment-hover);
-}
-
-.card-open .fly-btn-comment-half {
-  transform: translateY(-50%) scale(1);
-  opacity: 1;
-  pointer-events: auto;
-}
-
-/*
- * School (🎓) on half-day cards — apprentice-only, sits one slot beyond
- * comment-half(164): right: 164 + 40 = 204px.
- */
-.fly-btn-school-half {
-  right: 204px;
-  background-color: var(--color-fly-school);
-  transform: translateY(-50%) scale(0);
-  transition: transform 0.3s cubic-bezier(0.34, 1.56, 0.64, 1), opacity 0.15s ease;
-  transition-delay: 250ms;
-}
-
-.fly-btn-school-half:hover {
-  background-color: var(--color-fly-school-hover);
-}
-
-.card-open .fly-btn-school-half {
-  transform: translateY(-50%) scale(1);
-  opacity: 1;
-  pointer-events: auto;
-}
-
-/* Open state */
-.card-open .fly-btn-sick {
-  transform: translateY(-50%) scale(1);
-  opacity: 1;
-  pointer-events: auto;
-}
-
-.card-open .fly-btn-vacation {
-  transform: translateY(-50%) scale(1);
-  opacity: 1;
-  pointer-events: auto;
-}
-
-.card-open .fly-btn-split {
-  transform: translateY(-50%) scale(1);
-  opacity: 1;
-  pointer-events: auto;
-}
-
-.card-open .fly-btn-merge {
-  transform: translateY(-50%) scale(1);
-  opacity: 1;
-  pointer-events: auto;
-}
-
-.card-open .fly-btn-assign-site-half {
-  transform: translateY(-50%) scale(1);
-  opacity: 1;
-  pointer-events: auto;
-}
-
-.card-open .fly-btn-vacation-half,
-.card-open .fly-btn-sick-half {
-  transform: translateY(-50%) scale(1);
-  opacity: 1;
-  pointer-events: auto;
-}
-
-/* ── Half-day divider inside a day cell ─────────────────────────────────────── */
-.half-day-divider {
-  width: 100%;
-  border-top: 1px dashed var(--color-half-divider);
-  margin: 2px 0;
-}
-
-/* ── Day cell — container query root ──────────────────────────────────────── */
-.day-cell {
-  container-type: inline-size;
-}
-
-/* ── AM / PM columns wrapper ──────────────────────────────────────────────── */
-.half-day-cols {
-  display: flex;
-  flex-direction: column;
-}
-
-@container (min-width: 260px) {
-  .half-day-cols {
-    flex-direction: row;
-  }
-}
-
-/* ── Divider between AM and PM ───────────────────────────────────────────── */
-.half-day-col-divider {
-  background-color: var(--color-col-divider);
-  flex-shrink: 0;
-  /* Default (stacked): horizontal line */
-  width: 100%;
-  height: 1px;
-  margin: 2px 0;
-}
-
-@container (min-width: 260px) {
-  .half-day-col-divider {
-    /* Side-by-side: vertical line */
-    width: 1px;
-    height: auto;
-    margin: 6px 0;
-  }
-}
-
-/* ── Half-day section visibility helpers ────────────────────────────────────── */
-.half-col-visible {
-  min-height: 40px;
-}
-
-.half-col-collapsed {
-  min-height: 32px;
-}
-
-.half-day-col {
-  flex: 0 0 auto;
-}
-
-@container (min-width: 260px) {
-  .half-day-col {
-    flex: 1 1 0%;
-  }
-}
-
-.fd-no-grow {
-  flex-grow: 0;
-  flex-shrink: 0;
-}
-
-.half-day-cols-fill {
-  flex-grow: 1;
-  flex-shrink: 1;
-  flex-basis: 0%;
-}
-
-/* ── Site picker overlay ─────────────────────────────────────────────────────── */
+/* ── Site-day copy popover ───────────────────────────────────────────────────── */
 .site-picker {
   position: fixed;
   left: var(--picker-left);
   bottom: var(--picker-bottom);
-  /* Only SitePickerPopover sets this; SiteDayCopyPopover stays unclamped. */
   max-height: var(--picker-max-h, none);
 }

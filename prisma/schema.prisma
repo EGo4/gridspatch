@@ -179,6 +179,8 @@ model EmployeeDayComment {
   employeeId String
   employee   Employee @relation(fields: [employeeId], references: [id], onDelete: Cascade)
   date       DateTime @db.Date
+  /// null = the whole day; pre_lunch / after_lunch = only that half.
+  dayPart    DayPart?
   authorId   String
   author     User     @relation(fields: [authorId], references: [id], onDelete: Cascade)
   text       String

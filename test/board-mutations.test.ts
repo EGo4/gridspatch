@@ -9,6 +9,7 @@ import {
   copyWeekAssignments,
   copyDayAssignments,
   copySiteDayAssignments,
+  restoreEmployeeDay,
   type BoardMutationDb,
 } from "../src/server/services/boardMutations.ts";
 
@@ -433,3 +434,26 @@ await run(
     assert.equal(targetDateRows[0]!.weekId, "week-other");
   },
 );
+
+await run("restoreEmployeeDay replaces the whole day with the given state and touches no other day", async () => {
+  const db = new FakeBoardDb();
+  const day = "2026-04-13T00:00:00.000Z";
+  const otherDay = "2026-04-14T00:00:00.000Z";
+  await updateAssignment(db, "e1", "p1", day, WEEK, "full_day");
+  await updateAssignment(db, "e1", "p9", otherDay, WEEK, "full_day");
+  await setAvailability(db, "e1", day, WEEK, "sick", "after_lunch");
+
+  await restoreEmployeeDay(db, "e1", day, WEEK, {
+    assignments: [{ dayPart: "pre_lunch", projectId: "p2" }],
+    absences: [{ dayPart: "after_lunch", status: "vacation" }],
+  });
+
+  const onDay = (rows: Row[]) => rows.filter((r) => valueEquals(r.date, new Date(day)));
+  assert.deepEqual(onDay(db.assignments).map((a) => [a.dayPart, a.projectId]), [["pre_lunch", "p2"]]);
+  assert.deepEqual(onDay(db.availabilities).map((a) => [a.dayPart, a.status]), [["after_lunch", "vacation"]]);
+  assert.equal(db.assignments.filter((r) => valueEquals(r.date, new Date(otherDay))).length, 1);
+
+  await restoreEmployeeDay(db, "e1", day, WEEK, { assignments: [], absences: [] });
+  assert.equal(onDay(db.assignments).length, 0);
+  assert.equal(onDay(db.availabilities).length, 0);
+});
