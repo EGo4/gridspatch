@@ -347,7 +347,7 @@
     "layoutEmployee": "Mitarbeiterbasiert",
     "layoutSite": "Baustellenbasiert",
     "hoursPerDayNote": "Stunden pro vollem Tag: {hours}h",
-    "download": "CSV herunterladen",
+    "download": "{format} herunterladen",
     "noWeeksAvailable": "Noch keine Wochen verfügbar.",
     "csvWeek": "Woche",
     "csvSite": "Baustelle",
@@ -360,7 +360,15 @@
     "csvTue": "Di",
     "csvWed": "Mi",
     "csvThu": "Do",
-    "csvFri": "Fr"
+    "csvFri": "Fr",
+    "formatTitle": "Format",
+    "formatCsv": "CSV",
+    "formatXlsx": "Excel",
+    "formatPdf": "PDF",
+    "pdfTitle": "Arbeitsstunden",
+    "pdfPage": "Seite {page} von {total}",
+    "pdfContinued": "Forts.",
+    "pdfEmpty": "Keine Einträge"
   },
   "Settings": {
     "title": "Firmeneinstellungen",

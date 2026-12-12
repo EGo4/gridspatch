@@ -7,6 +7,9 @@ import type { WeekOption } from "~/server/services/export";
 
 type Mode = "week" | "weeks" | "month" | "year";
 type Layout = "employee" | "site";
+type Format = "csv" | "xlsx" | "pdf";
+const FORMATS: Format[] = ["csv", "xlsx", "pdf"];
+const FORMAT_LABEL_KEY = { csv: "formatCsv", xlsx: "formatXlsx", pdf: "formatPdf" } as const;
 
 const selectCls =
   "rounded-lg border border-[var(--color-border-subtle)] bg-[var(--color-bg-input)] px-3 py-2 text-xs text-[var(--color-text-primary)] focus:outline-none focus:border-[var(--color-border-strong)]";
@@ -19,6 +22,7 @@ export function ExportClient({ weeks, hoursPerDay }: { weeks: WeekOption[]; hour
 
   const [mode, setMode] = useState<Mode>("week");
   const [layout, setLayout] = useState<Layout>("employee");
+  const [format, setFormat] = useState<Format>("csv");
 
   const lastWeek = weeks[weeks.length - 1];
   const firstWeek = weeks[0];
@@ -62,6 +66,7 @@ export function ExportClient({ weeks, hoursPerDay }: { weeks: WeekOption[]; hour
 
   const handleDownload = () => {
     const params = new URLSearchParams();
+    params.set("format", format);
     params.set("layout", layout);
     params.set("mode", mode);
     if (mode === "week") params.set("week", week);
@@ -190,6 +195,26 @@ export function ExportClient({ weeks, hoursPerDay }: { weeks: WeekOption[]; hour
                   </div>
                 </div>
 
+                {/* Format */}
+                <div className="flex flex-col gap-2">
+                  <span className="text-[11px] font-semibold uppercase tracking-wider text-[var(--color-text-muted)]">{t("formatTitle")}</span>
+                  <div className="flex gap-1 rounded-lg bg-[var(--color-bg-input)] p-1">
+                    {FORMATS.map((f) => (
+                      <button
+                        key={f}
+                        type="button"
+                        onClick={() => setFormat(f)}
+                        aria-pressed={format === f}
+                        className={`flex-1 rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
+                          format === f ? "bg-accent text-white" : "text-[var(--color-text-secondary)] hover:text-[var(--color-text-primary)]"
+                        }`}
+                      >
+                        {t(FORMAT_LABEL_KEY[f])}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
                 <p className="text-[11px] text-[var(--color-text-faint)]">{t("hoursPerDayNote", { hours: hoursPerDay })}</p>
 
                 <button
@@ -197,7 +222,7 @@ export function ExportClient({ weeks, hoursPerDay }: { weeks: WeekOption[]; hour
                   onClick={handleDownload}
                   className="self-start rounded-lg bg-[var(--color-accent,#4f7cf0)] px-5 py-2 text-sm font-medium text-white transition-opacity hover:opacity-90"
                 >
-                  {t("download")}
+                  {t("download", { format: t(FORMAT_LABEL_KEY[format]) })}
                 </button>
               </div>
             )}

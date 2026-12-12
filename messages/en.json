@@ -347,7 +347,7 @@
     "layoutEmployee": "Employee-driven",
     "layoutSite": "Site-driven",
     "hoursPerDayNote": "Hours per full day: {hours}h",
-    "download": "Download CSV",
+    "download": "Download {format}",
     "noWeeksAvailable": "No weeks available yet.",
     "csvWeek": "Week",
     "csvSite": "Site",
@@ -360,7 +360,15 @@
     "csvTue": "Tue",
     "csvWed": "Wed",
     "csvThu": "Thu",
-    "csvFri": "Fri"
+    "csvFri": "Fri",
+    "formatTitle": "Format",
+    "formatCsv": "CSV",
+    "formatXlsx": "Excel",
+    "formatPdf": "PDF",
+    "pdfTitle": "Hours worked",
+    "pdfPage": "Page {page} of {total}",
+    "pdfContinued": "cont.",
+    "pdfEmpty": "No entries"
   },
   "Settings": {
     "title": "Company settings",

@@ -240,7 +240,14 @@ const buildWeekSheet = (
   };
 };
 
-// ── CSV rendering ─────────────────────────────────────────────────────────────
+// ── Table model ───────────────────────────────────────────────────────────────
+//
+// One format-neutral description of what an export contains: per week, a list
+// of blocks, each a header row plus data rows. CSV, XLSX and PDF are all
+// renderers over this model, which is what guarantees they carry exactly the
+// same data for the same parameters — no format has its own data path.
+
+export type ExportLayout = "employee" | "site";
 
 export type CsvLabels = {
   weekPrefix: string;
@@ -252,6 +259,59 @@ export type CsvLabels = {
   total: string;
   days: string[]; // Mon..Fri, length 5
 };
+/** Same labels drive every format; the CSV-era name is kept for existing callers. */
+export type ExportLabels = CsvLabels;
+
+export type ExportCell = string | number;
+
+export type ExportBlock = {
+  /** Site-driven: "Site: <name>" / Sick / Vacation / School. Employee-driven: null. */
+  title: string | null;
+  /** Plain section name (site name or absence label) for formats that show it as a column. */
+  section: string | null;
+  header: string[];
+  /** First cell is the employee name, every other cell is a number. */
+  rows: ExportCell[][];
+};
+
+export type ExportWeekTable = { weekLabel: string; blocks: ExportBlock[] };
+
+export const buildExportTables = (
+  sheets: ExportSheet[],
+  layout: ExportLayout,
+  labels: ExportLabels,
+): ExportWeekTable[] => {
+  if (layout === "employee") {
+    return sheets.map((sheet) => ({
+      weekLabel: sheet.weekLabel,
+      blocks: [{
+        title: null,
+        section: null,
+        header: [labels.employee, ...sheet.employeeDriven.siteNames, labels.sick, labels.vacation, labels.school],
+        rows: sheet.employeeDriven.rows.map((r) => [r.employeeName, ...r.hoursPerSite, r.sick, r.vacation, r.school]),
+      }],
+    }));
+  }
+
+  const dayHeader = [labels.employee, ...labels.days, labels.total];
+  const dayRows = (rows: SiteDrivenDayRow[]): ExportCell[][] => rows.map((r) => [r.employeeName, ...r.days, r.total]);
+  return sheets.map((sheet) => ({
+    weekLabel: sheet.weekLabel,
+    blocks: [
+      ...sheet.siteDriven.sites.map((site) => ({
+        title: `${labels.sitePrefix}: ${site.siteName}`,
+        section: site.siteName,
+        header: dayHeader,
+        rows: dayRows(site.rows),
+      })),
+      { title: labels.sick, section: labels.sick, header: dayHeader, rows: dayRows(sheet.siteDriven.sickRows) },
+      { title: labels.vacation, section: labels.vacation, header: dayHeader, rows: dayRows(sheet.siteDriven.vacationRows) },
+      { title: labels.school, section: labels.school, header: dayHeader, rows: dayRows(sheet.siteDriven.schoolRows) },
+    ],
+  }));
+};
+
+// ── CSV rendering ─────────────────────────────────────────────────────────────
 
 const escapeCsvField = (value: string | number): string => {
   const str = String(value);
@@ -261,30 +321,21 @@ const escapeCsvField = (value: string | number): string => {
 
 const csvRow = (fields: Array<string | number>): string => fields.map(escapeCsvField).join(",");
 
-export const renderEmployeeDrivenCsv = (sheets: ExportSheet[], labels: CsvLabels): string => {
-  const blocks = sheets.map((sheet) => {
-    const header = [labels.employee, ...sheet.employeeDriven.siteNames, labels.sick, labels.vacation, labels.school];
-    const rows = sheet.employeeDriven.rows.map((r) => csvRow([r.employeeName, ...r.hoursPerSite, r.sick, r.vacation, r.school]));
-    return [`${labels.weekPrefix}: ${sheet.weekLabel}`, csvRow(header), ...rows].join("\n");
-  });
-  return blocks.join("\n\n");
-};
+export const renderCsv = (tables: ExportWeekTable[], labels: ExportLabels): string =>
+  tables
+    .map((week) => {
+      const lines = [`${labels.weekPrefix}: ${week.weekLabel}`];
+      for (const block of week.blocks) {
+        // Titled blocks are set off by a blank line; an untitled one follows the week line directly.
+        if (block.title !== null) lines.push("", block.title);
+        lines.push(csvRow(block.header), ...block.rows.map(csvRow));
+      }
+      return lines.join("\n");
+    })
+    .join("\n\n");
 
-export const renderSiteDrivenCsv = (sheets: ExportSheet[], labels: CsvLabels): string => {
-  const dayHeader = [labels.employee, ...labels.days, labels.total];
+export const renderEmployeeDrivenCsv = (sheets: ExportSheet[], labels: CsvLabels): string =>
+  renderCsv(buildExportTables(sheets, "employee", labels), labels);
 
-  const blocks = sheets.map((sheet) => {
-    const siteBlocks = sheet.siteDriven.sites.map((site) => {
-      const rows = site.rows.map((r) => csvRow([r.employeeName, ...r.days, r.total]));
-      return [`${labels.sitePrefix}: ${site.siteName}`, csvRow(dayHeader), ...rows].join("\n");
-    });
-
-    const sickBlock = [labels.sick, csvRow(dayHeader), ...sheet.siteDriven.sickRows.map((r) => csvRow([r.employeeName, ...r.days, r.total]))].join("\n");
-    const vacationBlock = [labels.vacation, csvRow(dayHeader), ...sheet.siteDriven.vacationRows.map((r) => csvRow([r.employeeName, ...r.days, r.total]))].join("\n");
-    const schoolBlock = [labels.school, csvRow(dayHeader), ...sheet.siteDriven.schoolRows.map((r) => csvRow([r.employeeName, ...r.days, r.total]))].join("\n");
-
-    return [`${labels.weekPrefix}: ${sheet.weekLabel}`, ...siteBlocks, sickBlock, vacationBlock, schoolBlock].join("\n\n");
-  });
-
-  return blocks.join("\n\n");
-};
+export const renderSiteDrivenCsv = (sheets: ExportSheet[], labels: CsvLabels): string =>
+  renderCsv(buildExportTables(sheets, "site", labels), labels);
