@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { render, within, waitFor } from "@testing-library/react";
+import { fireEvent, render, within, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 
 import { BoardClient } from "~/components/board/BoardClient";
@@ -133,6 +133,17 @@ describe("BoardClient — sites view", () => {
     expect(within(pool()).queryByText("Alice")).not.toBeInTheDocument();
   });
 
+  it("starts a drag on a chip, even though the chip is a button", async () => {
+    render(<BoardClient {...baseProps} dbAssignments={[assignment("e1", "p1", "Monday")]} />);
+    const chip = within(cell("p1", "Monday")).getByText("Alice").closest("button")!;
+    chip.focus();
+    // Keyboard lift; the library rejects it on interactive elements unless the
+    // Draggable opts out of that blocking.
+    fireEvent.keyDown(chip, { key: " ", keyCode: 32, code: "Space" });
+    await waitFor(() => expect(chip).toHaveClass("dragging"));
+    fireEvent.keyDown(chip, { key: "Escape", keyCode: 27, code: "Escape" });
+  });
+
   it("moves a chip through its menu, and undo restores the exact earlier day", async () => {
     const user = userEvent.setup();
     render(<BoardClient {...baseProps} dbAssignments={[assignment("e1", "p1", "Monday")]} />);
@@ -155,12 +166,12 @@ describe("BoardClient — sites view", () => {
     );
   });
 
-  it("'PM elsewhere' splits the day and sends the afternoon to the picked site", async () => {
+  it("moving only the afternoon splits the day and sends the PM to the picked site", async () => {
     const user = userEvent.setup();
     render(<BoardClient {...baseProps} dbAssignments={[assignment("e1", "p1", "Monday")]} />);
 
     await user.click(within(cell("p1", "Monday")).getByText("Alice"));
-    await user.click(within(popover()).getByRole("button", { name: "pmElsewhere" }));
+    await user.click(within(popover()).getByRole("button", { name: "pm" }));
     await user.click(within(popover()).getByRole("option", { name: /Site Two/ }));
 
     await waitFor(() => expect(boardActions.updateAssignment).toHaveBeenCalled());
@@ -168,6 +179,32 @@ describe("BoardClient — sites view", () => {
     expect(boardActions.updateAssignment).toHaveBeenCalledWith("e1", "p2", weekDates.Monday, "week-1", "after_lunch");
     expect(within(cell("p1", "Monday")).getByText("am")).toBeInTheDocument();
     expect(within(cell("p2", "Monday")).getByText("pm")).toBeInTheDocument();
+  });
+
+  it("moving only the morning keeps the afternoon on the old site", async () => {
+    const user = userEvent.setup();
+    render(<BoardClient {...baseProps} dbAssignments={[assignment("e1", "p1", "Monday")]} />);
+
+    await user.click(within(cell("p1", "Monday")).getByText("Alice"));
+    await user.click(within(popover()).getByRole("button", { name: "am" }));
+    await user.click(within(popover()).getByRole("option", { name: /Site Two/ }));
+
+    await waitFor(() => expect(boardActions.updateAssignment).toHaveBeenCalledWith("e1", "p2", weekDates.Monday, "week-1", "pre_lunch"));
+    expect(within(cell("p1", "Monday")).getByText("pm")).toBeInTheDocument();
+    expect(within(cell("p2", "Monday")).getByText("am")).toBeInTheDocument();
+  });
+
+  it("'Full day' on a half merges in the other half from another site", async () => {
+    const user = userEvent.setup();
+    render(<BoardClient {...baseProps} dbAssignments={[assignment("e1", "p1", "Monday", "pre_lunch"), assignment("e1", "p2", "Monday", "after_lunch")]} />);
+
+    await user.click(within(cell("p1", "Monday")).getByText("Alice"));
+    await user.click(within(popover()).getByRole("button", { name: "fullDay" }));
+
+    await waitFor(() => expect(boardActions.mergeAssignment).toHaveBeenCalledWith("e1", "p1", weekDates.Monday, "week-1"));
+    expect(within(cell("p1", "Monday")).getByText("Alice")).toBeInTheDocument();
+    expect(within(cell("p1", "Monday")).queryByText("am")).not.toBeInTheDocument();
+    expect(within(cell("p2", "Monday")).queryByText("Alice")).not.toBeInTheDocument();
   });
 
   it("a half moved next to its own other half becomes one full day", async () => {
@@ -186,6 +223,17 @@ describe("BoardClient — sites view", () => {
     expect(within(cell("p1", "Monday")).getByText("Alice")).toBeInTheDocument();
     expect(within(cell("p1", "Monday")).queryByText("am")).not.toBeInTheDocument();
     expect(within(cell("p2", "Monday")).queryByText("Alice")).not.toBeInTheDocument();
+  });
+
+  it("quick icons on a free card: vacation in one click, school only for apprentices", async () => {
+    const user = userEvent.setup();
+    render(<BoardClient {...baseProps} />);
+
+    expect(within(pool()).queryByRole("button", { name: "Alice: absence_school" })).not.toBeInTheDocument();
+    expect(within(pool()).getByRole("button", { name: "Bob: absence_school" })).toBeInTheDocument();
+
+    await user.click(within(pool()).getByRole("button", { name: "Alice: absence_vacation" }));
+    expect(boardActions.setAvailability).toHaveBeenCalledWith("e1", weekDates.Monday, "week-1", "vacation", "full_day");
   });
 
   it("marking a chip sick from its menu persists the absence and lists the person as absent", async () => {

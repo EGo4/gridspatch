@@ -17,7 +17,7 @@ export type PeopleFilter = "all" | "free" | "absent";
 export type ChipRef = { employeeId: string; day: DayName; part: DayPart; projectId: string | null };
 
 export type PopState =
-  | { kind: "chip"; ref: ChipRef; mode: "move" | "pm" }
+  | { kind: "chip"; ref: ChipRef; mode: "move" | "am" | "pm" }
   | { kind: "free"; employeeId: string; day: DayName; part: DayPart }
   | { kind: "absent"; employeeId: string; day: DayName; part: DayPart; status: AvailabilityStatus }
   | { kind: "person"; employeeId: string }
@@ -30,7 +30,8 @@ export type PopState =
 
 export type BoardOps = {
   moveTo: (ref: ChipRef, toProjectId: string) => void;
-  pmElsewhere: (ref: ChipRef, toProjectId: string) => void;
+  /** Full-day chip: send one half to another site, the other half stays. */
+  halfElsewhere: (ref: ChipRef, toProjectId: string, half: "pre_lunch" | "after_lunch") => void;
   extendToFullDay: (ref: ChipRef) => void;
   unassign: (ref: ChipRef) => void;
   markAbsent: (employeeId: string, day: DayName, part: DayPart, status: AvailabilityStatus) => void;

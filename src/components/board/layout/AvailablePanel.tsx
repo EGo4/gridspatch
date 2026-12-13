@@ -11,10 +11,18 @@ import { useTranslations } from "next-intl";
 import { DAYS, type DayName } from "~/lib/constants";
 import type { DayPart, Employee } from "~/types";
 import { getDraggableId, poolFullDayId, poolHalfDayId } from "../boardIds";
-import { normalize, useBoard, type BoardApi } from "./boardApi";
-import { Avatar, DotsIcon, NoteBadge, SearchIcon } from "./parts";
+import { AssignSiteIcon, GraduationCapIcon, PalmTreeIcon, SyringeIcon } from "~/components/icons";
+import { isApprentice, normalize, useBoard, type BoardApi } from "./boardApi";
+import { Avatar, NoteBadge, SearchIcon } from "./parts";
 
 const fmt = (n: number) => (Number.isInteger(n) ? String(n) : n.toFixed(1));
+
+/** One-click absences on a free person's card (the same icons the old cards had). */
+const QUICK_ABSENCES = [
+  ["sick", SyringeIcon],
+  ["vacation", PalmTreeIcon],
+  ["school", GraduationCapIcon],
+] as const;
 
 export type FreeEntry = { employee: Employee; part: DayPart };
 
@@ -102,7 +110,7 @@ export function AvailablePanel({ open, onClose }: { open: boolean; onClose: () =
             {!holiday && free.map((entry, index) => {
               const selected = b.selection.has(entry.employee.id);
               return (
-                <Draggable key={`${entry.employee.id}-${entry.part}`} draggableId={getDraggableId(entry.employee.id, day, entry.part)} index={index}>
+                <Draggable key={`${entry.employee.id}-${entry.part}`} draggableId={getDraggableId(entry.employee.id, day, entry.part)} index={index} disableInteractiveElementBlocking>
                   {(drag, dragSnapshot) => (
                     <div
                       ref={drag.innerRef}
@@ -128,14 +136,29 @@ export function AvailablePanel({ open, onClose }: { open: boolean; onClose: () =
                       </span>
                       <NoteBadge count={b.noteCount(entry.employee.id, day, entry.part)} />
                       <WeekStrip employeeId={entry.employee.id} current={day} />
-                      <button
-                        type="button"
-                        className="gb-more"
-                        aria-label={t("moreFor", { name: entry.employee.name })}
-                        onClick={(e) => b.openPop({ kind: "free", employeeId: entry.employee.id, day, part: entry.part }, e.currentTarget)}
-                      >
-                        <DotsIcon size={12} />
-                      </button>
+                      <span className="gb-qa">
+                        <button
+                          type="button"
+                          className="gb-more plan"
+                          title={t("planPerson", { name: entry.employee.name })}
+                          aria-label={t("planPerson", { name: entry.employee.name })}
+                          onClick={(e) => b.openPop({ kind: "free", employeeId: entry.employee.id, day, part: entry.part }, e.currentTarget)}
+                        >
+                          <AssignSiteIcon size={14} />
+                        </button>
+                        {QUICK_ABSENCES.filter(([status]) => status !== "school" || isApprentice(entry.employee)).map(([status, Icon]) => (
+                          <button
+                            key={status}
+                            type="button"
+                            className={`gb-more ${status}`}
+                            title={t(`absence_${status}`)}
+                            aria-label={`${entry.employee.name}: ${t(`absence_${status}`)}`}
+                            onClick={() => b.ops.markAbsent(entry.employee.id, day, entry.part, status)}
+                          >
+                            <Icon size={14} />
+                          </button>
+                        ))}
+                      </span>
                     </div>
                   )}
                 </Draggable>

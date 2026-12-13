@@ -28,6 +28,7 @@ npm run test         # runs every test/*.test.ts via node --experimental-strip-t
 npm run test:components         # vitest run — component tests under test/components/*.test.tsx (jsdom + RTL)
 npm run test:components:watch   # same, in watch mode
 npm run db:seed      # re-seed after a reset
+npm run db:seed:demo # demo data (5 managers, 48 sites, 40 people, 3 planned weeks); safe to re-run
 npm run db:studio    # Prisma Studio
 
 npx prisma migrate dev --name <description>   # schema change → new migration

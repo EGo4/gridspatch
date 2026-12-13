@@ -203,6 +203,9 @@ function SiteCell({ site, day, readOnly }: { site: Project; day: DayName; readOn
                 draggableId={getDraggableId(entry.employee.id, day, entry.part)}
                 index={index}
                 isDragDisabled={holiday || selecting}
+                // The chip is a <button> (click opens its menu); without this the
+                // library refuses to start a drag on an interactive element.
+                disableInteractiveElementBlocking
               >
                 {(drag, dragSnapshot) => (
                   <button

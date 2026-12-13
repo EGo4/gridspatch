@@ -564,11 +564,12 @@ export function BoardClient({
       placeEntry(ref.employeeId, ref.day, ref.part, ref.projectId, toProjectId);
       return t("toastMoved", { name: nameOf(ref.employeeId), site: siteName(toProjectId), day: dayShort(ref.day) });
     }),
-    pmElsewhere: (ref, toProjectId) => edit(() => {
+    halfElsewhere: (ref, toProjectId, half) => edit(() => {
       if (!ref.projectId || ref.projectId === toProjectId) return null;
       splitDay(ref.employeeId, ref.day, fullDayDroppableId(ref.projectId, ref.day));
-      assignToSite(ref.employeeId, ref.day, toProjectId, afterLunchDroppableId(ref.projectId, ref.day), "after_lunch");
-      return t("toastPmMoved", { name: nameOf(ref.employeeId), site: siteName(toProjectId), day: dayShort(ref.day) });
+      const from = half === "pre_lunch" ? preLunchDroppableId(ref.projectId, ref.day) : afterLunchDroppableId(ref.projectId, ref.day);
+      assignToSite(ref.employeeId, ref.day, toProjectId, from, half);
+      return t(half === "pre_lunch" ? "toastAmMoved" : "toastPmMoved", { name: nameOf(ref.employeeId), site: siteName(toProjectId), day: dayShort(ref.day) });
     }),
     extendToFullDay: (ref) => edit(() => {
       if (!ref.projectId) return null;

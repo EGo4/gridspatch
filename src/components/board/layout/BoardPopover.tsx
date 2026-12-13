@@ -184,30 +184,57 @@ function ChipMenu({ pop }: { pop: Extract<PopState, { kind: "chip" }> }) {
   const b = useBoard();
   const { ref } = pop;
   const view = b.viewOf(ref.employeeId, ref.day);
-  const otherFree = ref.part === "pre_lunch" ? view.pm === null : ref.part === "after_lunch" ? view.am === null : false;
+  const other = ref.part === "pre_lunch" ? view.pm : ref.part === "after_lunch" ? view.am : undefined;
+  // The other half free, or on another site: either way this site can take the whole day.
+  // (Not when the other half is an absence — that stays.)
+  const canMerge = other === null || (other?.kind === "site" && other.projectId !== ref.projectId);
+  const otherSite = other?.kind === "site" ? (b.projectById.get(other.projectId)?.name ?? "") : null;
   const holiday = b.holidayOf(ref.day) === "public_holiday";
 
   return (
     <>
       <div className="gb-pop-actions top">
         <NotesButton employeeId={ref.employeeId} day={ref.day} part={ref.part} back={pop} />
-        {ref.part === "full_day" && !holiday && (
-          <button type="button" className="gb-btn" title={t("pmElsewhereTitle")} onClick={() => b.openPop({ ...pop, mode: "pm" }, b.popAnchor)}>
-            {t("pmElsewhere")}
+        {canMerge && (
+          <button
+            type="button"
+            className="gb-btn"
+            title={otherSite ? t("mergeHereTitle", { site: otherSite }) : undefined}
+            onClick={() => b.ops.extendToFullDay(ref)}
+          >
+            {t("fullDay")}
           </button>
         )}
-        {otherFree && <button type="button" className="gb-btn" onClick={() => b.ops.extendToFullDay(ref)}>{t("fullDay")}</button>}
         <button type="button" className="gb-btn" onClick={() => b.ops.unassign(ref)}>{t("unassign")}</button>
         <AbsenceButtons employeeId={ref.employeeId} onPick={(s) => b.ops.markAbsent(ref.employeeId, ref.day, ref.part, s)} />
       </div>
+      {ref.part === "full_day" && !holiday && (
+        // Which part of the day the site pick below moves; the rest stays here.
+        <div className="gb-movepart">
+          <span>{t("movePart")}</span>
+          <div className="gb-seg mini" role="group" aria-label={t("movePart")}>
+            {(["move", "am", "pm"] as const).map((m) => (
+              <button
+                key={m}
+                type="button"
+                aria-pressed={pop.mode === m}
+                title={m === "move" ? undefined : t(m === "am" ? "amElsewhereTitle" : "pmElsewhereTitle")}
+                onClick={() => b.openPop({ ...pop, mode: m }, b.popAnchor)}
+              >
+                {m === "move" ? t("fullDay") : t(m)}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
       {!holiday && (
         <SitePicker
           key={pop.mode}
           day={ref.day}
           exclude={ref.projectId}
-          label={pop.mode === "pm" ? t("pmAt") : t("moveTo")}
-          placeholder={pop.mode === "pm" ? t("pmAtPlaceholder") : t("moveToPlaceholder")}
-          onPick={(id) => (pop.mode === "pm" ? b.ops.pmElsewhere(ref, id) : b.ops.moveTo(ref, id))}
+          label={pop.mode === "am" ? t("amAt") : pop.mode === "pm" ? t("pmAt") : t("moveTo")}
+          placeholder={pop.mode === "am" ? t("amAtPlaceholder") : pop.mode === "pm" ? t("pmAtPlaceholder") : t("moveToPlaceholder")}
+          onPick={(id) => (pop.mode === "move" ? b.ops.moveTo(ref, id) : b.ops.halfElsewhere(ref, id, pop.mode === "am" ? "pre_lunch" : "after_lunch"))}
         />
       )}
     </>
@@ -303,7 +330,7 @@ function DayMenu({ day }: { day: DayName }) {
       <div className="gb-pop-sec">{t("holidaySettings")}</div>
       {holiday ? (
         <button type="button" className="gb-opt" onClick={() => b.ops.removeHoliday(day)}>
-          <span className="on">{t("clearHoliday")}</span>
+          <span className="on">{t(holiday === "company_holiday" ? "clearCompanyHoliday" : "clearPublicHoliday")}</span>
         </button>
       ) : (
         <>

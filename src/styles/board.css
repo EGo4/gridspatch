@@ -110,7 +110,8 @@
 .gb-menu-pop input { accent-color: var(--color-accent); }
 .gb-menu-pop hr { border: 0; border-top: 1px solid var(--color-border-subtle); margin: 0.25rem 0; }
 .gb-menu-pop .gb-scroll { max-height: 18rem; overflow: auto; display: flex; flex-direction: column; }
-.gb-poolbtn { display: none; }
+/* Compound selectors: .gb-btn / .gb-iconbtn set display later in this file. */
+.gb-btn.gb-poolbtn, .gb-iconbtn.gb-poolbtn { display: none; }
 @media (min-width: 1024px) { .gb-navbtn { display: none; } }
 
 /* ── Workspace ───────────────────────────────────────────────────────────── */
@@ -164,13 +165,17 @@
 .gb-pn small { color: var(--color-text-muted); font-size: 0.69rem; }
 .gb-pn small.am { color: var(--am-text); }
 .gb-pn small.pm { color: var(--pm-text); }
+/* Quick actions on a free person: plan at a site, sick, vacation, school. Always visible. */
+.gb-qa { display: flex; gap: 0.0625rem; margin-left: auto; flex-shrink: 0; }
 .gb-pitem .gb-more {
   border: 0; background: none; color: var(--color-text-muted); width: 1.5rem; height: 1.5rem; border-radius: 0.375rem;
-  display: grid; place-items: center; opacity: 0;
+  display: grid; place-items: center;
 }
-.gb-pitem:hover .gb-more, .gb-pitem .gb-more:focus-visible { opacity: 1; }
-.gb-pitem .gb-more:hover { background: var(--color-bg-active); color: var(--color-text-primary); }
-@media (hover: none) { .gb-pitem .gb-more { opacity: 1; } }
+.gb-pitem .gb-more:hover, .gb-pitem .gb-more:focus-visible { background: var(--color-bg-active); color: var(--color-text-primary); }
+.gb-pitem .gb-more.plan:hover { color: var(--color-accent-text); }
+.gb-pitem .gb-more.sick:hover { background: var(--color-sick-bg); color: var(--color-sick-txt); }
+.gb-pitem .gb-more.vacation:hover { background: var(--color-vacation-bg); color: var(--color-vacation-txt); }
+.gb-pitem .gb-more.school:hover { background: var(--color-school-bg); color: var(--color-school-txt); }
 .gb-wstrip { display: flex; gap: 0.125rem; }
 .gb-wstrip i { width: 0.44rem; height: 0.75rem; border-radius: 0.125rem; background: var(--color-text-muted); }
 .gb-wstrip i.half { background: linear-gradient(to bottom, var(--color-text-muted) 50%, var(--color-border-muted) 50%); }
@@ -494,7 +499,8 @@
     padding-top: env(safe-area-inset-top, 0px); padding-bottom: env(safe-area-inset-bottom, 0px);
   }
   .gb-pool:not(.open) { display: none; }
-  .gb-poolbtn { display: inline-flex; }
+  .gb-btn.gb-poolbtn { display: inline-flex; }
+  .gb-iconbtn.gb-poolbtn { display: grid; }
   .gb-find kbd { display: none; }
   .gb-find { min-width: 0; }
 }
@@ -577,3 +583,6 @@
   content: ""; display: block; width: 2.5rem; height: 0.25rem; border-radius: 999px; margin: 0.5rem auto 0;
   background: var(--color-border-strong); flex-shrink: 0;
 }
+
+/* Chip menu: which part of a full day the site pick moves. */
+.gb-movepart { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; padding: 0.5rem 0.625rem 0; font-size: 0.72rem; color: var(--color-text-muted); }
