@@ -1,18 +1,14 @@
 import { DAYS } from "../../lib/constants.ts";
 import { formatWeekLabel, getDayNameFromDate, toDateIso, toDateParam } from "../../lib/week.ts";
-import type { DayPart } from "../../types/index.ts";
 
-const DAY_WEIGHT: Record<DayPart, number> = {
-  full_day: 1,
-  pre_lunch: 0.5,
-  after_lunch: 0.5,
-};
+// Hours come straight from the stored minutes (a site segment of 90 minutes
+// is 1.5 h, whatever hoursPerDay is today). Absences are counted in days:
+// their minutes divided by the length of a full day (hoursPerDay).
 
 // ── DB shape ──────────────────────────────────────────────────────────────────
 
 type WeekRecord = { id: string; startDate: Date };
-type AssignmentRecord = { employeeId: string; projectId: string | null; weekId: string; date: Date; dayPart: string };
-type AvailabilityRecord = { employeeId: string; weekId: string; date: Date; dayPart: string; status: string };
+type SegmentRecord = { employeeId: string; projectId: string | null; weekId: string; date: Date; startMin: number; endMin: number; kind: string };
 type EmployeeRecord = { id: string; name: string };
 type ProjectRecord = { id: string; name: string };
 
@@ -20,11 +16,8 @@ export type ExportDb = {
   week: {
     findMany: (args: { orderBy: { startDate: "asc" } }) => Promise<WeekRecord[]>;
   };
-  assignment: {
-    findMany: (args: { where: { weekId: { in: string[] } } }) => Promise<AssignmentRecord[]>;
-  };
-  availability: {
-    findMany: (args: { where: { weekId: { in: string[] } } }) => Promise<AvailabilityRecord[]>;
+  daySegment: {
+    findMany: (args: { where: { weekId: { in: string[] } } }) => Promise<SegmentRecord[]>;
   };
   employee: {
     findMany: (args: { orderBy: { name: "asc" } }) => Promise<EmployeeRecord[]>;
@@ -99,6 +92,7 @@ export type ExportSheet = {
 };
 
 const round1 = (v: number) => Math.round(v * 10) / 10;
+const round2 = (v: number) => Math.round(v * 100) / 100;
 
 export const buildExportData = async (
   database: ExportDb,
@@ -108,9 +102,8 @@ export const buildExportData = async (
   if (weeks.length === 0) return [];
 
   const weekIds = weeks.map((w) => w.id);
-  const [assignments, availabilities, employees, projects] = await Promise.all([
-    database.assignment.findMany({ where: { weekId: { in: weekIds } } }),
-    database.availability.findMany({ where: { weekId: { in: weekIds } } }),
+  const [segments, employees, projects] = await Promise.all([
+    database.daySegment.findMany({ where: { weekId: { in: weekIds } } }),
     database.employee.findMany({ orderBy: { name: "asc" } }),
     database.project.findMany({ orderBy: { name: "asc" } }),
   ]);
@@ -118,27 +111,19 @@ export const buildExportData = async (
   const empNameById = new Map(employees.map((e) => [e.id, e.name]));
   const projNameById = new Map(projects.map((p) => [p.id, p.name]));
 
-  const assignmentsByWeek = new Map<string, AssignmentRecord[]>();
-  for (const a of assignments) {
-    let arr = assignmentsByWeek.get(a.weekId);
-    if (!arr) { arr = []; assignmentsByWeek.set(a.weekId, arr); }
-    arr.push(a);
+  const segmentsByWeek = new Map<string, SegmentRecord[]>();
+  for (const s of segments) {
+    let arr = segmentsByWeek.get(s.weekId);
+    if (!arr) { arr = []; segmentsByWeek.set(s.weekId, arr); }
+    arr.push(s);
   }
 
-  const availabilitiesByWeek = new Map<string, AvailabilityRecord[]>();
-  for (const av of availabilities) {
-    let arr = availabilitiesByWeek.get(av.weekId);
-    if (!arr) { arr = []; availabilitiesByWeek.set(av.weekId, arr); }
-    arr.push(av);
-  }
-
-  return weeks.map((week) => buildWeekSheet(week, assignmentsByWeek.get(week.id) ?? [], availabilitiesByWeek.get(week.id) ?? [], empNameById, projNameById, hoursPerDay));
+  return weeks.map((week) => buildWeekSheet(week, segmentsByWeek.get(week.id) ?? [], empNameById, projNameById, hoursPerDay));
 };
 
 const buildWeekSheet = (
   week: WeekOption,
-  weekAssignments: AssignmentRecord[],
-  weekAvailabilities: AvailabilityRecord[],
+  weekSegments: SegmentRecord[],
   empNameById: Map<string, string>,
   projNameById: Map<string, string>,
   hoursPerDay: number,
@@ -148,12 +133,12 @@ const buildWeekSheet = (
   // projectId -> employeeId -> hours per day (index 0-4 = Mon-Fri)
   const siteEmpDays = new Map<string, Map<string, number[]>>();
 
-  for (const a of weekAssignments) {
-    if (!a.projectId) continue;
+  for (const a of weekSegments) {
+    if (a.kind !== "site" || !a.projectId) continue;
     const dayName = getDayNameFromDate(a.date, week.startDateIso);
     if (!dayName) continue;
     const dayIndex = DAYS.indexOf(dayName);
-    const hours = (DAY_WEIGHT[a.dayPart as DayPart] ?? 0) * hoursPerDay;
+    const hours = (a.endMin - a.startMin) / 60;
 
     let empSite = empSiteHours.get(a.employeeId);
     if (!empSite) { empSite = new Map(); empSiteHours.set(a.employeeId, empSite); }
@@ -175,19 +160,20 @@ const buildWeekSheet = (
   const empVacationDays = new Map<string, number[]>();
   const empSchoolDays = new Map<string, number[]>();
 
-  for (const av of weekAvailabilities) {
+  const dayMinutes = hoursPerDay * 60;
+  for (const av of weekSegments) {
     const dayName = getDayNameFromDate(av.date, week.startDateIso);
     if (!dayName) continue;
     const dayIndex = DAYS.indexOf(dayName);
-    const countMap = av.status === "sick" ? empSick : av.status === "vacation" ? empVacation : av.status === "school" ? empSchool : null;
-    const dayMap = av.status === "sick" ? empSickDays : av.status === "vacation" ? empVacationDays : av.status === "school" ? empSchoolDays : null;
+    const countMap = av.kind === "sick" ? empSick : av.kind === "vacation" ? empVacation : av.kind === "school" ? empSchool : null;
+    const dayMap = av.kind === "sick" ? empSickDays : av.kind === "vacation" ? empVacationDays : av.kind === "school" ? empSchoolDays : null;
     if (!countMap || !dayMap) continue;
 
-    const weight = DAY_WEIGHT[av.dayPart as DayPart] ?? 1;
-    countMap.set(av.employeeId, (countMap.get(av.employeeId) ?? 0) + weight);
+    const weight = (av.endMin - av.startMin) / dayMinutes;
+    countMap.set(av.employeeId, round2((countMap.get(av.employeeId) ?? 0) + weight));
     let days = dayMap.get(av.employeeId);
     if (!days) { days = [0, 0, 0, 0, 0]; dayMap.set(av.employeeId, days); }
-    days[dayIndex] = weight;
+    days[dayIndex] = round2((days[dayIndex] ?? 0) + weight);
   }
 
   // ── Employee-driven ──────────────────────────────────────────────────────
@@ -224,7 +210,7 @@ const buildWeekSheet = (
       .map(([empId, days]) => ({
         employeeName: empNameById.get(empId) ?? empId,
         days,
-        total: days.reduce((sum, d) => sum + d, 0),
+        total: round2(days.reduce((sum, d) => sum + d, 0)),
       }))
       .sort((a, b) => a.employeeName.localeCompare(b.employeeName));
 

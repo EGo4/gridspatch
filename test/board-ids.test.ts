@@ -1,22 +1,19 @@
 import assert from "node:assert/strict";
 
 import {
-  getDraggableId,
-  parseFromDraggableId,
+  absenceDroppableId,
+  getAbsenceFromDroppableId,
   getDayFromDroppableId,
+  getDraggableId,
   getProjectIdFromDroppableId,
-  getDayPartFromDroppableId,
-  isPoolHalfDroppableId,
-  fullDayDroppableId,
-  preLunchDroppableId,
-  afterLunchDroppableId,
-  poolFullDayId,
-  poolHalfDayId,
+  parseFromDraggableId,
+  poolDroppableId,
+  siteDroppableId,
 } from "../src/components/board/boardIds.ts";
 
-const run = async (name: string, fn: () => void | Promise<void>) => {
+const run = (name: string, fn: () => void) => {
   try {
-    await fn();
+    fn();
     console.log(`PASS ${name}`);
   } catch (error) {
     console.error(`FAIL ${name}`);
@@ -24,64 +21,38 @@ const run = async (name: string, fn: () => void | Promise<void>) => {
   }
 };
 
-await run("getDraggableId and parseFromDraggableId round-trip", () => {
-  const id = getDraggableId("emp1", "Wednesday", "pre_lunch");
-  assert.equal(id, "emp1::Wednesday::pre_lunch");
-  assert.deepEqual(parseFromDraggableId(id), {
-    employeeId: "emp1",
-    day: "Wednesday",
-    dayPart: "pre_lunch",
-  });
+run("draggable ids round-trip employee, day and start minute", () => {
+  const id = getDraggableId("emp-1", "Tuesday", 240);
+  assert.deepEqual(parseFromDraggableId(id), { employeeId: "emp-1", day: "Tuesday", startMin: 240 });
 });
 
-await run("parseFromDraggableId defaults to full_day when the suffix is missing", () => {
-  assert.deepEqual(parseFromDraggableId("emp1::Wednesday"), {
-    employeeId: "emp1",
-    day: "Wednesday",
-    dayPart: "full_day",
-  });
+run("draggable ids keep dashes inside the employee id", () => {
+  const id = getDraggableId("a-b-c", "Monday", 0);
+  assert.deepEqual(parseFromDraggableId(id), { employeeId: "a-b-c", day: "Monday", startMin: 0 });
 });
 
-await run("fullDayDroppableId/preLunchDroppableId/afterLunchDroppableId encode project cells", () => {
-  assert.equal(fullDayDroppableId("proj1", "Monday"), "proj1-Monday");
-  assert.equal(preLunchDroppableId("proj1", "Monday"), "proj1-Monday-pre");
-  assert.equal(afterLunchDroppableId("proj1", "Monday"), "proj1-Monday-post");
+run("site droppables round-trip project id (with dashes) and day", () => {
+  const id = siteDroppableId("site-with-dashes", "Wednesday");
+  assert.equal(getProjectIdFromDroppableId(id), "site-with-dashes");
+  assert.equal(getDayFromDroppableId(id), "Wednesday");
 });
 
-await run("poolFullDayId/poolHalfDayId encode pool cells", () => {
-  assert.equal(poolFullDayId("Friday"), "pool-Friday");
-  assert.equal(poolHalfDayId("Friday"), "pool-Friday-half");
+run("pool droppables have no project and carry their day", () => {
+  const id = poolDroppableId("Friday");
+  assert.equal(getProjectIdFromDroppableId(id), null);
+  assert.equal(getDayFromDroppableId(id), "Friday");
 });
 
-await run("getDayFromDroppableId extracts the day from project and pool cells", () => {
-  assert.equal(getDayFromDroppableId("proj1-Tuesday"), "Tuesday");
-  assert.equal(getDayFromDroppableId("proj1-Tuesday-pre"), "Tuesday");
-  assert.equal(getDayFromDroppableId("proj1-Tuesday-post"), "Tuesday");
-  assert.equal(getDayFromDroppableId("pool-Tuesday"), "Tuesday");
-  assert.equal(getDayFromDroppableId("pool-Tuesday-half"), "Tuesday");
+run("an id without a known day yields no project and no day", () => {
+  assert.equal(getProjectIdFromDroppableId("garbage"), null);
+  assert.equal(getDayFromDroppableId("garbage"), "");
 });
 
-await run("getDayFromDroppableId returns empty string for an unrecognised id", () => {
-  assert.equal(getDayFromDroppableId("not-a-real-cell"), "");
-});
-
-await run("getProjectIdFromDroppableId extracts the project id, null for pool cells", () => {
-  assert.equal(getProjectIdFromDroppableId("proj1-Tuesday"), "proj1");
-  assert.equal(getProjectIdFromDroppableId("proj1-Tuesday-pre"), "proj1");
-  assert.equal(getProjectIdFromDroppableId("proj1-Tuesday-post"), "proj1");
-  assert.equal(getProjectIdFromDroppableId("pool-Tuesday"), null);
-  assert.equal(getProjectIdFromDroppableId("pool-Tuesday-half"), null);
-});
-
-await run("getDayPartFromDroppableId reads the -pre/-post suffix", () => {
-  assert.equal(getDayPartFromDroppableId("proj1-Tuesday-pre"), "pre_lunch");
-  assert.equal(getDayPartFromDroppableId("proj1-Tuesday-post"), "after_lunch");
-  assert.equal(getDayPartFromDroppableId("proj1-Tuesday"), "full_day");
-  assert.equal(getDayPartFromDroppableId("pool-Tuesday"), "full_day");
-});
-
-await run("isPoolHalfDroppableId identifies only the pool's half-day droppable", () => {
-  assert.equal(isPoolHalfDroppableId("pool-Tuesday-half"), true);
-  assert.equal(isPoolHalfDroppableId("pool-Tuesday"), false);
-  assert.equal(isPoolHalfDroppableId("proj1-Tuesday-half"), false);
+run("absence droppables carry their kind and day, and are neither a site nor the pool", () => {
+  const id = absenceDroppableId("vacation", "Thursday");
+  assert.equal(getAbsenceFromDroppableId(id), "vacation");
+  assert.equal(getDayFromDroppableId(id), "Thursday");
+  assert.equal(getProjectIdFromDroppableId(id), null);
+  assert.equal(getAbsenceFromDroppableId(siteDroppableId("p1", "Thursday")), null);
+  assert.equal(getAbsenceFromDroppableId(poolDroppableId("Thursday")), null);
 });

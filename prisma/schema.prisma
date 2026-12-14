@@ -93,6 +93,7 @@ model Employee {
 
   assignments    Assignment[]
   availabilities Availability[]
+  daySegments    DaySegment[]
   dayComments    EmployeeDayComment[]
 }
 
@@ -108,6 +109,7 @@ model Project {
   constructionManager   User?   @relation(fields: [constructionManagerId], references: [id], onDelete: SetNull)
 
   assignments       Assignment[]
+  daySegments       DaySegment[]
   statusTransitions ProjectStatusTransition[]
 }
 
@@ -133,6 +135,7 @@ model Week {
 
   assignments    Assignment[]
   availabilities Availability[]
+  daySegments    DaySegment[]
 }
 
 enum DayPart {
@@ -141,6 +144,9 @@ enum DayPart {
   after_lunch
 }
 
+/// Legacy, read by nothing since DaySegment replaced it (migration
+/// 20261213120000_day_segments copied every row over). Kept one release as a
+/// fallback, then dropped together with Availability and the DayPart enum.
 model Assignment {
   id      String   @id @default(cuid())
   date    DateTime @db.Date
@@ -159,6 +165,7 @@ model Assignment {
   @@index([projectId, date])
 }
 
+/// Legacy — see Assignment.
 model Availability {
   id         String   @id @default(cuid())
   employeeId String
@@ -174,13 +181,40 @@ model Availability {
   @@index([weekId])
 }
 
+/// One person's working day, as up to four time spans (src/lib/daySegments.ts).
+/// Free time is not stored: it is the gaps between segments. The migration
+/// adds what Prisma can't express: a CHECK (0 <= startMin < endMin) and an
+/// exclusion constraint (btree_gist) so two segments of one person and date
+/// can never overlap.
+model DaySegment {
+  id         String   @id @default(cuid())
+  employeeId String
+  employee   Employee @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  date       DateTime @db.Date
+  weekId     String
+  week       Week     @relation(fields: [weekId], references: [id], onDelete: Cascade)
+  /// Minutes from the start of the working day (0 = workday start).
+  startMin   Int
+  endMin     Int
+  /// site | sick | vacation | school
+  kind       String
+  /// Set exactly when kind = site.
+  projectId  String?
+  project    Project? @relation(fields: [projectId], references: [id], onDelete: Cascade)
+
+  @@unique([employeeId, date, startMin])
+  @@index([weekId, date])
+  @@index([projectId, date])
+}
+
 model EmployeeDayComment {
   id         String   @id @default(cuid())
   employeeId String
   employee   Employee @relation(fields: [employeeId], references: [id], onDelete: Cascade)
   date       DateTime @db.Date
-  /// null = the whole day; pre_lunch / after_lunch = only that half.
-  dayPart    DayPart?
+  /// null = the whole day; otherwise the span (minutes, as DaySegment) the note is about.
+  startMin   Int?
+  endMin     Int?
   authorId   String
   author     User     @relation(fields: [authorId], references: [id], onDelete: Cascade)
   text       String
@@ -200,6 +234,9 @@ model Holiday {
 model CompanySettings {
   id                String   @id
   hoursPerDay       Int      @default(8)
+  /// Clock time the working day starts, in minutes after midnight (420 = 07:00).
+  /// null = the board shows durations ("3 h") instead of clock times.
+  workdayStart      Int?     @default(420)
   /// Initial status for newly created/imported sites: planned | active | on_hold
   defaultSiteStatus String   @default("planned")
   updatedAt         DateTime @updatedAt

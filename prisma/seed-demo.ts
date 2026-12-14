@@ -12,7 +12,7 @@
 // weeks are replaced. Nothing else in the database is touched. Writes go
 // through the plain client, so they don't land in the audit log.
 
-import { PrismaClient, type DayPart, type Employee, type Project, type User } from "@prisma/client";
+import { PrismaClient, type Employee, type Project, type User } from "@prisma/client";
 
 const prisma = new PrismaClient();
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -82,6 +82,7 @@ const initialsOf = (name: string) => {
   return (parts[0]![0]! + parts[parts.length - 1]![0]!).toUpperCase();
 };
 
+const DAY_MINUTES = 8 * 60;
 type Half = { kind: "site"; projectId: string } | { kind: "absent"; status: "sick" | "vacation" | "school" } | null;
 
 async function main() {
@@ -173,8 +174,7 @@ async function main() {
       create: { startDate, endDate, isCurrent: startDate.toISOString().slice(0, 10) === currentKey },
     });
 
-    await prisma.assignment.deleteMany({ where: { weekId: week.id, employeeId: { in: personIds } } });
-    await prisma.availability.deleteMany({ where: { weekId: week.id, employeeId: { in: personIds } } });
+    await prisma.daySegment.deleteMany({ where: { weekId: week.id, employeeId: { in: personIds } } });
     await prisma.employeeDayComment.deleteMany({
       where: { employeeId: { in: personIds }, date: { gte: startDate, lte: endDate } },
     });
@@ -183,8 +183,14 @@ async function main() {
     // some half days split across two sites, a few sick runs, a lighter Friday.
     const staffed = shuffle([...active]).slice(0, 30);
     const homes = staffed.slice(0, 24);
-    const assignmentRows: Array<{ employeeId: string; projectId: string; date: Date; dayPart: DayPart; weekId: string }> = [];
-    const availabilityRows: Array<{ employeeId: string; date: Date; dayPart: DayPart; status: string; weekId: string }> = [];
+    // Segments in minutes from the start of an 8-hour day (see src/lib/daySegments.ts).
+    const segmentRows: Array<{ employeeId: string; date: Date; weekId: string; startMin: number; endMin: number; kind: string; projectId: string | null }> = [];
+    const push = (employeeId: string, date: Date, startMin: number, endMin: number, half: Exclude<Half, null>) =>
+      segmentRows.push({
+        employeeId, date, weekId: week.id, startMin, endMin,
+        kind: half.kind === "site" ? "site" : half.status,
+        projectId: half.kind === "site" ? half.projectId : null,
+      });
 
     people.forEach((p, idx) => {
       const home = homes[(idx * 5 + w * 3) % homes.length]!.id;
@@ -214,31 +220,37 @@ async function main() {
           if (r < 0.035) { sickCarry = true; am = pm = absent("sick"); }
           else if (r < 0.1 + fri) { am = pm = null; }
           else if (r < 0.15 + fri) { am = site(home); pm = null; }
+          else if (r < 0.19 + fri) {
+            // A day in three parts: 3 h home, 1.5 h elsewhere, the rest home again… or free.
+            push(p.id, date, 0, 180, site(home)!);
+            push(p.id, date, 180, 270, site(other)!);
+            if (R() < 0.7) push(p.id, date, 270, DAY_MINUTES, site(staffed[(idx + d) % staffed.length]!.id)!);
+            continue;
+          }
           else if (r < 0.22 + fri) { am = site(home); pm = site(other); }
           else if (r < 0.3 + fri) { am = pm = site(other); }
           else { am = pm = site(home); }
         }
 
         const same = am !== null && JSON.stringify(am) === JSON.stringify(pm);
-        const halves: Array<[DayPart, Half]> = same ? [["full_day", am]] : [["pre_lunch", am], ["after_lunch", pm]];
-        for (const [dayPart, half] of halves) {
-          if (!half) continue;
-          if (half.kind === "site") assignmentRows.push({ employeeId: p.id, projectId: half.projectId, date, dayPart, weekId: week.id });
-          else availabilityRows.push({ employeeId: p.id, date, dayPart, status: half.status, weekId: week.id });
+        if (same) push(p.id, date, 0, DAY_MINUTES, am!);
+        else {
+          if (am) push(p.id, date, 0, DAY_MINUTES / 2, am);
+          if (pm) push(p.id, date, DAY_MINUTES / 2, DAY_MINUTES, pm);
         }
       }
     });
 
-    await prisma.assignment.createMany({ data: assignmentRows });
-    await prisma.availability.createMany({ data: availabilityRows });
-    assignments += assignmentRows.length;
-    absences += availabilityRows.length;
+    await prisma.daySegment.createMany({ data: segmentRows });
+    assignments += segmentRows.filter((r) => r.kind === "site").length;
+    absences += segmentRows.filter((r) => r.kind !== "site").length;
 
     if (w === 0) {
-      const noteRows = NOTES.map(([person, day, dayPart, author, text]) => ({
+      const noteRows = NOTES.map(([person, day, half, author, text]) => ({
         employeeId: people[person]!.id,
         date: new Date(startDate.getTime() + day * DAY_MS),
-        dayPart,
+        startMin: half === null ? null : half === "pre_lunch" ? 0 : DAY_MINUTES / 2,
+        endMin: half === null ? null : half === "pre_lunch" ? DAY_MINUTES / 2 : DAY_MINUTES,
         authorId: managers[author]!.id,
         text,
       }));

@@ -32,7 +32,6 @@ export const zDateIso = z
 /** A bare `YYYY-MM-DD` date param, matching `toDateParam()` in lib/week.ts. */
 export const zDateParam = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, { message: "Expected YYYY-MM-DD" });
 
-export const zDayPart = z.enum(["full_day", "pre_lunch", "after_lunch"]);
 export const zAvailabilityStatus = z.enum(["sick", "vacation", "school"]);
 /** Nullable/optional — "no role" is a valid, common employee state. */
 export const zEmployeeRole = z.enum(ROLE_KEYS).nullable().optional();

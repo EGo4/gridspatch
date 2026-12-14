@@ -10,6 +10,19 @@ import {
   type CsvLabels,
 } from "../src/server/services/export.ts";
 
+// The fixtures below still read like the old tables (full_day / pre_lunch /
+// after_lunch); legacy() turns them into DaySegment rows of an 8-hour day,
+// exactly as the day_segments migration did.
+type LegacyAssignment = { employeeId: string; projectId: string | null; weekId: string; date: Date; dayPart: string };
+type LegacyAbsence = { employeeId: string; weekId: string; date: Date; dayPart: string; status: string };
+const SPAN: Record<string, [number, number]> = { full_day: [0, 480], pre_lunch: [0, 240], after_lunch: [240, 480] };
+const legacy = (assignments: LegacyAssignment[], absences: LegacyAbsence[]) => ({
+  findMany: async () => [
+    ...assignments.map((a) => ({ employeeId: a.employeeId, projectId: a.projectId, weekId: a.weekId, date: a.date, startMin: SPAN[a.dayPart]![0], endMin: SPAN[a.dayPart]![1], kind: "site" })),
+    ...absences.map((a) => ({ employeeId: a.employeeId, projectId: null, weekId: a.weekId, date: a.date, startMin: SPAN[a.dayPart]![0], endMin: SPAN[a.dayPart]![1], kind: a.status })),
+  ],
+});
+
 const run = async (name: string, fn: () => void | Promise<void>) => {
   try {
     await fn();
@@ -59,22 +72,17 @@ await run("resolveWeeksForRange filters by mode", () => {
 await run("buildExportData aggregates hours per site and absences per day", async () => {
   const db: ExportDb = {
     week: { findMany: async () => [{ id: "week-1", startDate: new Date("2026-04-13T00:00:00.000Z") }] },
-    assignment: {
-      findMany: async () => [
+    daySegment: legacy([
         { employeeId: "alice", projectId: "site-a", weekId: "week-1", date: new Date("2026-04-13T00:00:00.000Z"), dayPart: "full_day" }, // Mon
         { employeeId: "alice", projectId: "site-a", weekId: "week-1", date: new Date("2026-04-14T00:00:00.000Z"), dayPart: "full_day" }, // Tue
         { employeeId: "alice", projectId: "site-a", weekId: "week-1", date: new Date("2026-04-15T00:00:00.000Z"), dayPart: "pre_lunch" }, // Wed AM
         { employeeId: "alice", projectId: "site-b", weekId: "week-1", date: new Date("2026-04-15T00:00:00.000Z"), dayPart: "after_lunch" }, // Wed PM
         { employeeId: "bob", projectId: "site-b", weekId: "week-1", date: new Date("2026-04-16T00:00:00.000Z"), dayPart: "full_day" }, // Thu
         { employeeId: "bob", projectId: "site-b", weekId: "week-1", date: new Date("2026-04-17T00:00:00.000Z"), dayPart: "full_day" }, // Fri
-      ],
-    },
-    availability: {
-      findMany: async () => [
+      ], [
         { employeeId: "alice", weekId: "week-1", date: new Date("2026-04-17T00:00:00.000Z"), dayPart: "full_day", status: "sick" }, // Fri
         { employeeId: "bob", weekId: "week-1", date: new Date("2026-04-13T00:00:00.000Z"), dayPart: "full_day", status: "vacation" }, // Mon
-      ],
-    },
+      ]),
     employee: { findMany: async () => [{ id: "alice", name: "Alice" }, { id: "bob", name: "Bob" }] },
     project: { findMany: async () => [{ id: "site-a", name: "Site A" }, { id: "site-b", name: "Site B" }] },
   };
@@ -108,12 +116,9 @@ await run("buildExportData aggregates hours per site and absences per day", asyn
 await run("buildExportData weights a half-day absence as 0.5 day, not 1", async () => {
   const db: ExportDb = {
     week: { findMany: async () => [{ id: "week-1", startDate: new Date("2026-04-13T00:00:00.000Z") }] },
-    assignment: { findMany: async () => [] },
-    availability: {
-      findMany: async () => [
+    daySegment: legacy([], [
         { employeeId: "alice", weekId: "week-1", date: new Date("2026-04-13T00:00:00.000Z"), dayPart: "pre_lunch", status: "sick" }, // Mon AM
-      ],
-    },
+      ]),
     employee: { findMany: async () => [{ id: "alice", name: "Alice" }] },
     project: { findMany: async () => [] },
   };
@@ -128,12 +133,9 @@ await run("buildExportData weights a half-day absence as 0.5 day, not 1", async 
 await run("buildExportData weights a half-day school absence as 0.5 day, not 1", async () => {
   const db: ExportDb = {
     week: { findMany: async () => [{ id: "week-1", startDate: new Date("2026-04-13T00:00:00.000Z") }] },
-    assignment: { findMany: async () => [] },
-    availability: {
-      findMany: async () => [
+    daySegment: legacy([], [
         { employeeId: "alice", weekId: "week-1", date: new Date("2026-04-13T00:00:00.000Z"), dayPart: "pre_lunch", status: "school" }, // Mon AM
-      ],
-    },
+      ]),
     employee: { findMany: async () => [{ id: "alice", name: "Alice" }] },
     project: { findMany: async () => [] },
   };
@@ -188,4 +190,23 @@ await run("renderSiteDrivenCsv sections sites then Sick/Vacation/School blocks p
   assert.ok(csv.includes("Sick\nEmployee,Mon,Tue,Wed,Thu,Fri,Total\nAlice,0,0,0,0,1,1"));
   assert.ok(csv.includes("Vacation\nEmployee,Mon,Tue,Wed,Thu,Fri,Total"));
   assert.ok(csv.includes("School\nEmployee,Mon,Tue,Wed,Thu,Fri,Total\nBob,0,0.5,0,0,0,0.5"));
+});
+
+await run("buildExportData counts free-length segments exactly: site hours from minutes, absences as a share of the day", async () => {
+  const mon = new Date("2026-04-13T00:00:00.000Z");
+  const db: ExportDb = {
+    week: { findMany: async () => [{ id: "week-1", startDate: mon }] },
+    daySegment: {
+      findMany: async () => [
+        { employeeId: "alice", projectId: "site-a", weekId: "week-1", date: mon, startMin: 0, endMin: 180, kind: "site" },
+        { employeeId: "alice", projectId: "site-b", weekId: "week-1", date: mon, startMin: 180, endMin: 270, kind: "site" },
+        { employeeId: "alice", projectId: null, weekId: "week-1", date: mon, startMin: 360, endMin: 480, kind: "sick" },
+      ],
+    },
+    employee: { findMany: async () => [{ id: "alice", name: "Alice" }] },
+    project: { findMany: async () => [{ id: "site-a", name: "Site A" }, { id: "site-b", name: "Site B" }] },
+  };
+  const [sheet] = await buildExportData(db, [week1], 8);
+  assert.deepEqual(sheet!.employeeDriven.rows, [{ employeeName: "Alice", hoursPerSite: [3, 1.5], sick: 0.25, vacation: 0, school: 0 }]);
+  assert.deepEqual(sheet!.siteDriven.sickRows, [{ employeeName: "Alice", days: [0.25, 0, 0, 0, 0], total: 0.25 }]);
 });

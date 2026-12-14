@@ -12,15 +12,21 @@ const SETTINGS_ID = "singleton";
 const DEFAULT_HOURS_PER_DAY = 8;
 const DEFAULT_SITE_STATUS: InitialSiteStatus = "planned";
 const zHoursPerDay = z.number().finite().positive().max(24);
+const DEFAULT_WORKDAY_START = 7 * 60;
+/** Minutes after midnight on the 15-minute raster; null = show durations, not clock times. */
+const zWorkdayStart = z.number().int().min(0).max(23 * 60 + 45).multipleOf(15).nullable();
 
 export type CompanySettings = {
   hoursPerDay: number;
   defaultSiteStatus: InitialSiteStatus;
+  /** Clock time the working day starts (minutes after midnight), or null for durations only. */
+  workdayStart: number | null;
 };
 
 const updateSettingsSchema = z.object({
   hoursPerDay: zHoursPerDay,
   defaultSiteStatus: zInitialSiteStatus,
+  workdayStart: zWorkdayStart,
 });
 
 // Read-only and deliberately unguarded (see CLAUDE.md): every role that
@@ -33,6 +39,7 @@ export async function getCompanySettings(): Promise<CompanySettings> {
   return {
     hoursPerDay: settings?.hoursPerDay ?? DEFAULT_HOURS_PER_DAY,
     defaultSiteStatus: status.success ? status.data : DEFAULT_SITE_STATUS,
+    workdayStart: settings ? settings.workdayStart : DEFAULT_WORKDAY_START,
   };
 }
 

@@ -4,18 +4,22 @@
 // selected day, and who is absent. Free people can be dragged onto a site
 // cell of that day, or clicked to select several and then placed with one
 // click on a cell. Dropping a chip here sends it back to the pool.
+//
+// Someone free for only part of the day shows up with that free time; every
+// free gap of their day is its own card (draggable on its own).
 
 import { useState } from "react";
 import { Draggable, Droppable } from "@hello-pangea/dnd";
 import { useTranslations } from "next-intl";
 import { DAYS, type DayName } from "~/lib/constants";
-import type { DayPart, Employee } from "~/types";
-import { getDraggableId, poolFullDayId, poolHalfDayId } from "../boardIds";
+import type { Employee } from "~/types";
+import { spanLength, type Span } from "~/lib/daySegments";
+import { getDraggableId, poolDroppableId } from "../boardIds";
 import { AssignSiteIcon, GraduationCapIcon, PalmTreeIcon, SyringeIcon } from "~/components/icons";
 import { isApprentice, normalize, useBoard, type BoardApi } from "./boardApi";
-import { Avatar, NoteBadge, SearchIcon } from "./parts";
+import { Avatar, MiniTimeline, NoteBadge, SearchIcon } from "./parts";
 
-const fmt = (n: number) => (Number.isInteger(n) ? String(n) : n.toFixed(1));
+const fmt = (n: number) => (Number.isInteger(n) ? String(n) : String(Math.round(n * 10) / 10));
 
 /** One-click absences on a free person's card (the same icons the old cards had). */
 const QUICK_ABSENCES = [
@@ -24,26 +28,35 @@ const QUICK_ABSENCES = [
   ["school", GraduationCapIcon],
 ] as const;
 
-export type FreeEntry = { employee: Employee; part: DayPart };
+export type FreeEntry = { employee: Employee; span: Span; whole: boolean };
 
-/** Free people on a day: whole-day pool cards first, then half-day ones. */
+/** Free time on a day, one entry per free gap: whole free days first, then by name. */
 export function freeEntries(b: BoardApi, day: DayName): FreeEntry[] {
-  return [
-    ...(b.state[poolFullDayId(day)] ?? []).map((e) => ({ employee: e.employee, part: "full_day" as const })),
-    ...(b.state[poolHalfDayId(day)] ?? []).map((e) => ({ employee: e.employee, part: e.dayPart })),
-  ].sort((x, y) => x.employee.name.localeCompare(y.employee.name));
-}
-
-/** People with any absence on a day, with the stored part and status. */
-export function absentEntries(b: BoardApi, day: DayName) {
-  const list: Array<{ employee: Employee; part: DayPart; status: "sick" | "vacation" | "school" }> = [];
+  const list: FreeEntry[] = [];
   for (const employee of b.employees) {
-    const v = b.viewOf(employee.id, day);
-    for (const [part, value] of [["full_day", v.full], ["pre_lunch", v.am], ["after_lunch", v.pm]] as const) {
-      if (value?.kind === "absent") list.push({ employee, part, status: value.status });
+    for (const span of b.gapsOf(employee.id, day)) {
+      list.push({ employee, span, whole: span.startMin === 0 && span.endMin >= b.dayLen });
     }
   }
-  return list.sort((x, y) => x.employee.name.localeCompare(y.employee.name));
+  return list.sort((x, y) => Number(y.whole) - Number(x.whole) || x.employee.name.localeCompare(y.employee.name) || x.span.startMin - y.span.startMin);
+}
+
+/** Every absence on a day, with its span and status. */
+export function absentEntries(b: BoardApi, day: DayName) {
+  const list: Array<{ employee: Employee; span: Span; whole: boolean; status: "sick" | "vacation" | "school" }> = [];
+  for (const employee of b.employees) {
+    for (const s of b.dayOf(employee.id, day)) {
+      if (s.kind !== "site") list.push({ employee, span: s, whole: s.startMin === 0 && s.endMin >= b.dayLen, status: s.kind });
+    }
+  }
+  return list.sort((x, y) => x.employee.name.localeCompare(y.employee.name) || x.span.startMin - y.span.startMin);
+}
+
+/** "frei 07:00–11:00 · 4 h" / "free 4 h" under a partly free person's name. */
+export function freeLabel(b: BoardApi, span: Span, t: ReturnType<typeof useTranslations>) {
+  return b.workdayStart === null
+    ? t("freeFor", { duration: b.duration(spanLength(span)) })
+    : t("freeSpan", { span: b.spanLabel(span), duration: b.duration(spanLength(span)) });
 }
 
 export function WeekStrip({ employeeId, current }: { employeeId: string; current: DayName }) {
@@ -51,11 +64,11 @@ export function WeekStrip({ employeeId, current }: { employeeId: string; current
   return (
     <span className="gb-wstrip" aria-hidden="true">
       {DAYS.map((d) => {
-        const s = b.slots[employeeId]?.[d];
+        const segs = b.dayOf(employeeId, d);
         let cls = "";
-        if (!s || (s.am === null && s.pm === null)) cls = "free";
-        else if (s.am?.kind === "absent" || s.pm?.kind === "absent") cls = "off";
-        else if (s.am === null || s.pm === null) cls = "half";
+        if (segs.length === 0) cls = "free";
+        else if (segs.some((s) => s.kind !== "site")) cls = "off";
+        else if (b.gapsOf(employeeId, d).length > 0) cls = "half";
         return <i key={d} className={`${cls} ${d === current ? "cur" : ""}`} />;
       })}
     </span>
@@ -102,21 +115,22 @@ export function AvailablePanel({ open, onClose }: { open: boolean; onClose: () =
           <input value={query} onChange={(e) => setQuery(e.target.value)} placeholder={t("filterPeople")} aria-label={t("filterPeople")} autoComplete="off" />
         </label>
       </div>
-      <Droppable droppableId={poolFullDayId(day)} type={day} isDropDisabled={holiday}>
+      <Droppable droppableId={poolDroppableId(day)} type={day} isDropDisabled={holiday}>
         {(provided, snapshot) => (
           <div ref={provided.innerRef} {...provided.droppableProps} className={`gb-pool-list ${snapshot.isDraggingOver ? "over" : ""}`}>
             {holiday && <div className="gb-empty">{t("publicHoliday")}</div>}
             {!holiday && free.length > 0 && <div className="gb-sec"><span>{t("free")}</span><span>{free.length}</span></div>}
             {!holiday && free.map((entry, index) => {
               const selected = b.selection.has(entry.employee.id);
+              const ref = { employeeId: entry.employee.id, day, ...entry.span };
               return (
-                <Draggable key={`${entry.employee.id}-${entry.part}`} draggableId={getDraggableId(entry.employee.id, day, entry.part)} index={index} disableInteractiveElementBlocking>
+                <Draggable key={`${entry.employee.id}-${entry.span.startMin}`} draggableId={getDraggableId(entry.employee.id, day, entry.span.startMin)} index={index} disableInteractiveElementBlocking>
                   {(drag, dragSnapshot) => (
                     <div
                       ref={drag.innerRef}
                       {...drag.draggableProps}
                       {...drag.dragHandleProps}
-                      className={`gb-pitem ${dragSnapshot.isDragging ? "dragging" : ""}`}
+                      className={`gb-pitem ${entry.whole ? "" : "part"} ${dragSnapshot.isDragging ? "dragging" : ""}`}
                       role="option"
                       aria-selected={selected}
                       title={t("selectToPlace")}
@@ -131,10 +145,9 @@ export function AvailablePanel({ open, onClose }: { open: boolean; onClose: () =
                       <Avatar employee={entry.employee} />
                       <span className="gb-pn">
                         <b>{entry.employee.name}</b>
-                        {entry.part === "pre_lunch" && <small className="am">{t("freeAm")}</small>}
-                        {entry.part === "after_lunch" && <small className="pm">{t("freePm")}</small>}
+                        {!entry.whole && <small className="part">{freeLabel(b, entry.span, t)}</small>}
                       </span>
-                      <NoteBadge count={b.noteCount(entry.employee.id, day, entry.part)} />
+                      <NoteBadge count={b.noteCount(entry.employee.id, day, entry.span)} />
                       <WeekStrip employeeId={entry.employee.id} current={day} />
                       <span className="gb-qa">
                         <button
@@ -142,7 +155,7 @@ export function AvailablePanel({ open, onClose }: { open: boolean; onClose: () =
                           className="gb-more plan"
                           title={t("planPerson", { name: entry.employee.name })}
                           aria-label={t("planPerson", { name: entry.employee.name })}
-                          onClick={(e) => b.openPop({ kind: "free", employeeId: entry.employee.id, day, part: entry.part }, e.currentTarget)}
+                          onClick={(e) => b.openPop({ kind: "free", ref }, e.currentTarget)}
                         >
                           <AssignSiteIcon size={14} />
                         </button>
@@ -153,12 +166,13 @@ export function AvailablePanel({ open, onClose }: { open: boolean; onClose: () =
                             className={`gb-more ${status}`}
                             title={t(`absence_${status}`)}
                             aria-label={`${entry.employee.name}: ${t(`absence_${status}`)}`}
-                            onClick={() => b.ops.markAbsent(entry.employee.id, day, entry.part, status)}
+                            onClick={() => b.ops.markAbsent(ref, status)}
                           >
                             <Icon size={14} />
                           </button>
                         ))}
                       </span>
+                      {!entry.whole && <MiniTimeline segments={b.dayOf(entry.employee.id, day)} dayLen={b.dayLen} gap={entry.span} />}
                     </div>
                   )}
                 </Draggable>
@@ -169,17 +183,17 @@ export function AvailablePanel({ open, onClose }: { open: boolean; onClose: () =
             {absent.length > 0 && <div className="gb-sec"><span>{t("absent")}</span><span>{absent.length}</span></div>}
             {absent.map((entry) => (
               <button
-                key={`${entry.employee.id}-${entry.part}`}
+                key={`${entry.employee.id}-${entry.span.startMin}`}
                 type="button"
                 className="gb-pitem"
-                onClick={(e) => b.openPop({ kind: "absent", employeeId: entry.employee.id, day, part: entry.part, status: entry.status }, e.currentTarget)}
+                onClick={(e) => b.openPop({ kind: "absent", ref: { employeeId: entry.employee.id, day, ...entry.span }, status: entry.status }, e.currentTarget)}
               >
                 <Avatar employee={entry.employee} />
                 <span className="gb-pn">
                   <b>{entry.employee.name}</b>
-                  {entry.part !== "full_day" && <small className={entry.part === "pre_lunch" ? "am" : "pm"}>{entry.part === "pre_lunch" ? t("am") : t("pm")}</small>}
+                  {!entry.whole && <small className="part">{b.spanLabel(entry.span)}</small>}
                 </span>
-                <NoteBadge count={b.noteCount(entry.employee.id, day, entry.part)} />
+                <NoteBadge count={b.noteCount(entry.employee.id, day, entry.span)} />
                 <span className={`gb-absbadge gb-abs-${entry.status}`}>{t(`absence_${entry.status}`)}</span>
               </button>
             ))}

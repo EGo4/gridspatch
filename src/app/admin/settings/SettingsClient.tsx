@@ -14,9 +14,11 @@ const inputCls =
 export function SettingsClient({
   hoursPerDay,
   defaultSiteStatus: initialDefaultSiteStatus,
+  workdayStart: initialWorkdayStart,
 }: {
   hoursPerDay: number;
   defaultSiteStatus: InitialSiteStatus;
+  workdayStart: number | null;
 }) {
   const router = useRouter();
   const t = useTranslations("Settings");
@@ -25,19 +27,26 @@ export function SettingsClient({
 
   const [value, setValue] = useState(String(hoursPerDay));
   const [defaultSiteStatus, setDefaultSiteStatus] = useState(initialDefaultSiteStatus);
+  const [startValue, setStartValue] = useState(
+    initialWorkdayStart === null ? "" : `${String(Math.floor(initialWorkdayStart / 60)).padStart(2, "0")}:${String(initialWorkdayStart % 60).padStart(2, "0")}`,
+  );
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
 
   const parsed = Number(value);
-  const canSave = Number.isFinite(parsed) && parsed > 0;
+  // "HH:MM" from <input type="time">, empty = durations only.
+  const startMatch = /^(\d{2}):(\d{2})$/.exec(startValue);
+  const workdayStart = startMatch ? Number(startMatch[1]) * 60 + Number(startMatch[2]) : null;
+  const startValid = startValue === "" || (workdayStart !== null && workdayStart % 15 === 0);
+  const canSave = Number.isFinite(parsed) && parsed > 0 && startValid;
 
   const handleSave = async () => {
     setError(null);
     setSuccessMsg(null);
     setSaving(true);
     try {
-      await updateCompanySettings({ hoursPerDay: parsed, defaultSiteStatus });
+      await updateCompanySettings({ hoursPerDay: parsed, defaultSiteStatus, workdayStart });
       setSuccessMsg(t("saved"));
       router.refresh();
     } catch (e) {
@@ -99,6 +108,21 @@ export function SettingsClient({
                     className={inputCls}
                   />
                   <p className="text-[11px] text-[var(--color-text-faint)]">{t("hoursPerDayHint")}</p>
+                </div>
+
+                <div className="flex flex-col gap-1.5">
+                  <label htmlFor="workday-start" className="text-[11px] font-semibold uppercase tracking-wider text-[var(--color-text-muted)]">
+                    {t("workdayStartLabel")}
+                  </label>
+                  <input
+                    id="workday-start"
+                    type="time"
+                    step={900}
+                    value={startValue}
+                    onChange={(e) => setStartValue(e.target.value)}
+                    className={inputCls}
+                  />
+                  <p className="text-[11px] text-[var(--color-text-faint)]">{startValid ? t("workdayStartHint") : t("workdayStartRaster")}</p>
                 </div>
 
                 <div className="flex flex-col gap-1.5">

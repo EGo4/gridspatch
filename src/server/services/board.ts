@@ -7,9 +7,8 @@ import {
   toDateIso,
   toDateParam,
 } from "../../lib/week.ts";
-import type { Assignment, Availability, DayPart, Employee, Project, ProjectStatus } from "../../types/index.ts";
+import type { DaySegmentRecord, Employee, NoteCount, Project, ProjectStatus } from "../../types/index.ts";
 import { getSuperStatus } from "../../types/index.ts";
-import { commentCountKey } from "../../lib/noteKeys.ts";
 
 type WeekRecord = {
   id: string;
@@ -19,18 +18,15 @@ type WeekRecord = {
 };
 
 export type BoardDb = {
-  assignment: {
-    findMany: (args: { where: { weekId: string } }) => Promise<Assignment[]>;
+  daySegment: {
+    findMany: (args: { where: { weekId: string } }) => Promise<DaySegmentRecord[]>;
   };
   employeeDayComment: {
     groupBy: (args: {
-      by: ["employeeId", "date", "dayPart"];
+      by: ["employeeId", "date", "startMin", "endMin"];
       where: { date: { gte: Date; lte: Date } };
       _count: { _all: true };
-    }) => Promise<Array<{ employeeId: string; date: Date; dayPart: DayPart | null; _count: { _all: number } }>>;
-  };
-  availability: {
-    findMany: (args: { where: { weekId: string } }) => Promise<Availability[]>;
+    }) => Promise<Array<{ employeeId: string; date: Date; startMin: number | null; endMin: number | null; _count: { _all: number } }>>;
   };
   employee: {
     findMany: () => Promise<Array<Employee & { startDate: Date | null; endDate: Date | null }>>;
@@ -102,31 +98,32 @@ export const getBoardPageData = async (database: BoardDb, requestedWeekParam?: s
     },
   });
 
-  const [weeks, rawProjects, rawEmployees, assignments, availabilities, allTransitions, rawHolidays, commentGroups] = await Promise.all([
+  const [weeks, rawProjects, rawEmployees, segments, allTransitions, rawHolidays, commentGroups] = await Promise.all([
     database.week.findMany({ orderBy: { startDate: "desc" } }),
     database.project.findMany({
       orderBy: { name: "asc" },
       include: { constructionManager: { select: { id: true, name: true } } },
     }),
     database.employee.findMany(),
-    database.assignment.findMany({ where: { weekId: selectedWeek.id } }),
-    database.availability.findMany({ where: { weekId: selectedWeek.id } }),
+    database.daySegment.findMany({ where: { weekId: selectedWeek.id } }),
     database.projectStatusTransition.findMany({ orderBy: { weekStartDate: "asc" } }),
     database.holiday.findMany({ where: { date: { gte: weekStart, lte: weekEnd } } }),
     database.employeeDayComment.groupBy({
-      by: ["employeeId", "date", "dayPart"],
+      by: ["employeeId", "date", "startMin", "endMin"],
       where: { date: { gte: weekStart, lte: weekEnd } },
       _count: { _all: true },
     }),
   ]);
 
-  // Keyed by commentCountKey (`${employeeId}::${dateIso}::${scope}`, scope
-  // "full_day" for whole-day notes) — cheap presence/count check per chip,
-  // full comment text is only fetched on demand when the notes view opens.
-  const commentCounts: Record<string, number> = {};
-  for (const group of commentGroups) {
-    commentCounts[commentCountKey(group.employeeId, toDateIso(group.date), group.dayPart ?? "full_day")] = group._count._all;
-  }
+  // Cheap presence/count per person, date and span; the full text is only
+  // fetched when a notes view opens.
+  const noteCounts: NoteCount[] = commentGroups.map((g) => ({
+    employeeId: g.employeeId,
+    dateIso: toDateIso(g.date),
+    startMin: g.startMin,
+    endMin: g.endMin,
+    count: g._count._all,
+  }));
 
   const employees: Employee[] = rawEmployees.filter((emp) => {
     if (emp.startDate && emp.startDate > weekEnd) return false;
@@ -170,12 +167,11 @@ export const getBoardPageData = async (database: BoardDb, requestedWeekParam?: s
   }));
 
   return {
-    dbAssignments: assignments,
-    dbAvailability: availabilities,
+    dbSegments: segments,
     dbEmployees: employees,
     dbProjects: projects,
     dbHolidays,
-    dbCommentCounts: commentCounts,
+    dbNoteCounts: noteCounts,
     weekStatusMap,
     selectedWeek: toBoardWeek(selectedWeek, locale),
     weeks: weeks.map((w) => toBoardWeek(w, locale)),

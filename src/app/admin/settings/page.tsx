@@ -4,6 +4,6 @@ import { SettingsClient } from "./SettingsClient";
 
 export default async function CompanySettingsPage() {
   await requireAdminPage();
-  const { hoursPerDay, defaultSiteStatus } = await getCompanySettings();
-  return <SettingsClient hoursPerDay={hoursPerDay} defaultSiteStatus={defaultSiteStatus} />;
+  const { hoursPerDay, defaultSiteStatus, workdayStart } = await getCompanySettings();
+  return <SettingsClient hoursPerDay={hoursPerDay} defaultSiteStatus={defaultSiteStatus} workdayStart={workdayStart} />;
 }

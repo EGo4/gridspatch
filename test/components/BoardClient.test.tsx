@@ -3,8 +3,10 @@ import { fireEvent, render, within, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 
 import { BoardClient } from "~/components/board/BoardClient";
+import { siteColor } from "~/components/board/siteColor";
 import { getWeekDateMap, toDateParam } from "~/lib/week";
-import type { Assignment, Availability, BoardWeek, Employee, Project } from "~/types";
+import { formatClockShort, formatSpan, type Segment } from "~/lib/daySegments";
+import type { BoardWeek, DaySegmentRecord, Employee, Project } from "~/types";
 
 // ── Mocks ────────────────────────────────────────────────────────────────────
 // BoardClient talks to the server exclusively through these "use server" action
@@ -30,18 +32,13 @@ vi.mock("~/components/Sidebar", () => ({
 }));
 
 const boardActions = vi.hoisted(() => ({
-  updateAssignment: vi.fn().mockResolvedValue({ success: true }),
-  splitAssignment: vi.fn().mockResolvedValue({ success: true }),
-  mergeAssignment: vi.fn().mockResolvedValue({ success: true }),
+  setEmployeeDay: vi.fn().mockResolvedValue({ success: true }),
   copyDayAssignments: vi.fn().mockResolvedValue({ success: true, skipped: 0 }),
   copySiteDayAssignments: vi.fn().mockResolvedValue({ success: true, skipped: 0 }),
   copyWeekAssignments: vi.fn().mockResolvedValue({ success: true }),
-  setAvailability: vi.fn().mockResolvedValue({ success: true }),
-  clearAvailability: vi.fn().mockResolvedValue({ success: true }),
   clearProjectAssignmentsForWeek: vi.fn().mockResolvedValue({ success: true }),
   setHoliday: vi.fn().mockResolvedValue({ success: true }),
   clearHoliday: vi.fn().mockResolvedValue({ success: true }),
-  restoreEmployeeDay: vi.fn().mockResolvedValue({ success: true }),
 }));
 vi.mock("~/server/actions/board", () => boardActions);
 
@@ -71,6 +68,9 @@ vi.mock("~/server/actions/comments", () => commentActions);
 const WEEK_START = "2099-01-05T00:00:00.000Z"; // a Monday
 const weekDates = getWeekDateMap(WEEK_START);
 
+const DAY = 480;
+const START = 420; // 07:00
+
 const selectedWeek: BoardWeek = {
   id: "week-1",
   startDateIso: WEEK_START,
@@ -93,19 +93,28 @@ const projects: Project[] = [site("p1", "Site One"), site("p2", "Site Two")];
 const baseProps = {
   dbProjects: projects,
   dbEmployees: employees,
-  dbAssignments: [] as Assignment[],
-  dbAvailability: [] as Availability[],
+  dbSegments: [] as DaySegmentRecord[],
   dbHolidays: [],
-  dbCommentCounts: {},
+  dbNoteCounts: [],
   weekStatusMap: {} as Record<string, string>,
   selectedWeek,
   weeks: [selectedWeek],
   years: [] as number[],
   projectYears: {} as Record<string, number[]>,
+  dayMinutes: DAY,
+  workdayStart: START as number | null,
 };
 
-const assignment = (employeeId: string, projectId: string, day: keyof typeof weekDates, dayPart: Assignment["dayPart"] = "full_day"): Assignment =>
-  ({ employeeId, projectId, date: new Date(weekDates[day]), weekId: "week-1", dayPart });
+const AM = { startMin: 0, endMin: 240 };
+const PM = { startMin: 240, endMin: 480 };
+const FULL = { startMin: 0, endMin: DAY };
+
+const segment = (employeeId: string, projectId: string, day: keyof typeof weekDates, span = FULL): DaySegmentRecord =>
+  ({ employeeId, projectId, date: new Date(weekDates[day]), kind: "site", ...span });
+const siteSeg = (projectId: string, span = FULL): Segment => ({ ...span, kind: "site", projectId });
+const absentSeg = (kind: "sick" | "vacation" | "school", span = FULL): Segment => ({ ...span, kind, projectId: null });
+// What a part chip shows next to the name: its clock span.
+const short = (span: { startMin: number; endMin: number }) => formatClockShort(span, START);
 
 // ── DOM helpers ──────────────────────────────────────────────────────────────
 // Droppables carry @hello-pangea/dnd's `data-rfd-*` attributes: one per
@@ -127,14 +136,35 @@ beforeEach(() => {
 
 describe("BoardClient — sites view", () => {
   it("lists free people in the Available panel and planned people as chips", () => {
-    render(<BoardClient {...baseProps} dbAssignments={[assignment("e1", "p1", "Monday")]} />);
+    render(<BoardClient {...baseProps} dbSegments={[segment("e1", "p1", "Monday")]} />);
     expect(within(cell("p1", "Monday")).getByText("Alice")).toBeInTheDocument();
     expect(within(pool()).getByText("Bob")).toBeInTheDocument();
     expect(within(pool()).queryByText("Alice")).not.toBeInTheDocument();
   });
 
+  it("gives each site one colour: its row in Sites, its slots in People, its swatch in the picker", async () => {
+    const user = userEvent.setup();
+    render(<BoardClient {...baseProps} dbSegments={[segment("e1", "p1", "Monday")]} />);
+    const colour = siteColor("p1");
+    expect(row("p1").style.getPropertyValue("--rc")).toBe(colour);
+    // Pinning still works on a tinted row, and the row keeps its colour.
+    await user.click(within(row("p1")).getByRole("button", { name: "pin: Site One" }));
+    expect(within(row("p1")).getByRole("button", { name: "unpin: Site One" })).toHaveAttribute("aria-pressed", "true");
+    expect(row("p1").style.getPropertyValue("--rc")).toBe(colour);
+
+    await user.click(within(cell("p1", "Monday")).getByText("Alice"));
+    const swatches = [...popover().querySelectorAll<HTMLElement>(".gb-sw")].map((s) => s.style.getPropertyValue("--rc"));
+    expect(swatches).toEqual([siteColor("p2")]); // the current site isn't offered as a move target
+
+    await user.keyboard("{Escape}");
+    await user.click(within(document.body).getByRole("button", { name: "viewPeople" }));
+    const slot = within(row("e1")).getByTitle("Site One");
+    expect(slot).toHaveClass("site");
+    expect(slot.style.getPropertyValue("--rc")).toBe(colour);
+  });
+
   it("starts a drag on a chip, even though the chip is a button", async () => {
-    render(<BoardClient {...baseProps} dbAssignments={[assignment("e1", "p1", "Monday")]} />);
+    render(<BoardClient {...baseProps} dbSegments={[segment("e1", "p1", "Monday")]} />);
     const chip = within(cell("p1", "Monday")).getByText("Alice").closest("button")!;
     chip.focus();
     // Keyboard lift; the library rejects it on interactive elements unless the
@@ -146,12 +176,12 @@ describe("BoardClient — sites view", () => {
 
   it("moves a chip through its menu, and undo restores the exact earlier day", async () => {
     const user = userEvent.setup();
-    render(<BoardClient {...baseProps} dbAssignments={[assignment("e1", "p1", "Monday")]} />);
+    render(<BoardClient {...baseProps} dbSegments={[segment("e1", "p1", "Monday")]} />);
 
     await user.click(within(cell("p1", "Monday")).getByText("Alice"));
     await user.click(within(popover()).getByRole("option", { name: /Site Two/ }));
 
-    expect(boardActions.updateAssignment).toHaveBeenCalledWith("e1", "p2", weekDates.Monday, "week-1", "full_day");
+    expect(boardActions.setEmployeeDay).toHaveBeenCalledWith("e1", weekDates.Monday, "week-1", [siteSeg("p2")]);
     expect(within(cell("p2", "Monday")).getByText("Alice")).toBeInTheDocument();
 
     await user.click(within(document.body).getByRole("button", { name: "undo" }));
@@ -159,51 +189,30 @@ describe("BoardClient — sites view", () => {
     expect(within(cell("p1", "Monday")).getByText("Alice")).toBeInTheDocument();
     expect(within(cell("p2", "Monday")).queryByText("Alice")).not.toBeInTheDocument();
     await waitFor(() =>
-      expect(boardActions.restoreEmployeeDay).toHaveBeenCalledWith("e1", weekDates.Monday, "week-1", {
-        assignments: [{ dayPart: "full_day", projectId: "p1" }],
-        absences: [],
-      }),
+      expect(boardActions.setEmployeeDay).toHaveBeenLastCalledWith("e1", weekDates.Monday, "week-1", [siteSeg("p1")]),
     );
   });
 
-  it("moving only the afternoon splits the day and sends the PM to the picked site", async () => {
+  it("the chip menu has no whole-day/AM/PM move switch", async () => {
     const user = userEvent.setup();
-    render(<BoardClient {...baseProps} dbAssignments={[assignment("e1", "p1", "Monday")]} />);
+    render(<BoardClient {...baseProps} dbSegments={[segment("e1", "p1", "Monday")]} />);
 
     await user.click(within(cell("p1", "Monday")).getByText("Alice"));
-    await user.click(within(popover()).getByRole("button", { name: "pm" }));
-    await user.click(within(popover()).getByRole("option", { name: /Site Two/ }));
-
-    await waitFor(() => expect(boardActions.updateAssignment).toHaveBeenCalled());
-    expect(boardActions.splitAssignment).toHaveBeenCalledWith("e1", "p1", weekDates.Monday, "week-1");
-    expect(boardActions.updateAssignment).toHaveBeenCalledWith("e1", "p2", weekDates.Monday, "week-1", "after_lunch");
-    expect(within(cell("p1", "Monday")).getByText("am")).toBeInTheDocument();
-    expect(within(cell("p2", "Monday")).getByText("pm")).toBeInTheDocument();
+    expect(within(popover()).queryByRole("group", { name: "movePart" })).not.toBeInTheDocument();
+    expect(within(popover()).queryByRole("button", { name: "am" })).not.toBeInTheDocument();
+    expect(within(popover()).queryByRole("button", { name: "pm" })).not.toBeInTheDocument();
   });
 
-  it("moving only the morning keeps the afternoon on the old site", async () => {
+  it("'Full day' on a part stretches it over the whole day, replacing the other site", async () => {
     const user = userEvent.setup();
-    render(<BoardClient {...baseProps} dbAssignments={[assignment("e1", "p1", "Monday")]} />);
-
-    await user.click(within(cell("p1", "Monday")).getByText("Alice"));
-    await user.click(within(popover()).getByRole("button", { name: "am" }));
-    await user.click(within(popover()).getByRole("option", { name: /Site Two/ }));
-
-    await waitFor(() => expect(boardActions.updateAssignment).toHaveBeenCalledWith("e1", "p2", weekDates.Monday, "week-1", "pre_lunch"));
-    expect(within(cell("p1", "Monday")).getByText("pm")).toBeInTheDocument();
-    expect(within(cell("p2", "Monday")).getByText("am")).toBeInTheDocument();
-  });
-
-  it("'Full day' on a half merges in the other half from another site", async () => {
-    const user = userEvent.setup();
-    render(<BoardClient {...baseProps} dbAssignments={[assignment("e1", "p1", "Monday", "pre_lunch"), assignment("e1", "p2", "Monday", "after_lunch")]} />);
+    render(<BoardClient {...baseProps} dbSegments={[segment("e1", "p1", "Monday", AM), segment("e1", "p2", "Monday", PM)]} />);
 
     await user.click(within(cell("p1", "Monday")).getByText("Alice"));
     await user.click(within(popover()).getByRole("button", { name: "fullDay" }));
 
-    await waitFor(() => expect(boardActions.mergeAssignment).toHaveBeenCalledWith("e1", "p1", weekDates.Monday, "week-1"));
+    expect(boardActions.setEmployeeDay).toHaveBeenCalledWith("e1", weekDates.Monday, "week-1", [siteSeg("p1")]);
     expect(within(cell("p1", "Monday")).getByText("Alice")).toBeInTheDocument();
-    expect(within(cell("p1", "Monday")).queryByText("am")).not.toBeInTheDocument();
+    expect(within(cell("p1", "Monday")).queryByText(short(AM))).not.toBeInTheDocument();
     expect(within(cell("p2", "Monday")).queryByText("Alice")).not.toBeInTheDocument();
   });
 
@@ -212,16 +221,16 @@ describe("BoardClient — sites view", () => {
     render(
       <BoardClient
         {...baseProps}
-        dbAssignments={[assignment("e1", "p1", "Monday", "pre_lunch"), assignment("e1", "p2", "Monday", "after_lunch")]}
+        dbSegments={[segment("e1", "p1", "Monday", AM), segment("e1", "p2", "Monday", PM)]}
       />,
     );
 
     await user.click(within(cell("p2", "Monday")).getByText("Alice"));
     await user.click(within(popover()).getByRole("option", { name: /Site One/ }));
 
-    expect(boardActions.mergeAssignment).toHaveBeenCalledWith("e1", "p1", weekDates.Monday, "week-1");
+    expect(boardActions.setEmployeeDay).toHaveBeenCalledWith("e1", weekDates.Monday, "week-1", [siteSeg("p1")]);
     expect(within(cell("p1", "Monday")).getByText("Alice")).toBeInTheDocument();
-    expect(within(cell("p1", "Monday")).queryByText("am")).not.toBeInTheDocument();
+    expect(within(cell("p1", "Monday")).queryByText(short(AM))).not.toBeInTheDocument();
     expect(within(cell("p2", "Monday")).queryByText("Alice")).not.toBeInTheDocument();
   });
 
@@ -233,17 +242,17 @@ describe("BoardClient — sites view", () => {
     expect(within(pool()).getByRole("button", { name: "Bob: absence_school" })).toBeInTheDocument();
 
     await user.click(within(pool()).getByRole("button", { name: "Alice: absence_vacation" }));
-    expect(boardActions.setAvailability).toHaveBeenCalledWith("e1", weekDates.Monday, "week-1", "vacation", "full_day");
+    expect(boardActions.setEmployeeDay).toHaveBeenCalledWith("e1", weekDates.Monday, "week-1", [absentSeg("vacation")]);
   });
 
   it("marking a chip sick from its menu persists the absence and lists the person as absent", async () => {
     const user = userEvent.setup();
-    render(<BoardClient {...baseProps} dbAssignments={[assignment("e1", "p1", "Monday")]} />);
+    render(<BoardClient {...baseProps} dbSegments={[segment("e1", "p1", "Monday")]} />);
 
     await user.click(within(cell("p1", "Monday")).getByText("Alice"));
     await user.click(within(popover()).getByRole("button", { name: "absence_sick" }));
 
-    expect(boardActions.setAvailability).toHaveBeenCalledWith("e1", weekDates.Monday, "week-1", "sick", "full_day");
+    expect(boardActions.setEmployeeDay).toHaveBeenCalledWith("e1", weekDates.Monday, "week-1", [absentSeg("sick")]);
     expect(within(cell("p1", "Monday")).queryByText("Alice")).not.toBeInTheDocument();
     expect(within(pool()).getByText("absent")).toBeInTheDocument();
     expect(within(pool()).getByText("Alice")).toBeInTheDocument();
@@ -255,45 +264,122 @@ describe("BoardClient — sites view", () => {
 
     await user.click(within(pool()).getByText("Alice"));
     await user.click(cell("p1", "Tuesday"));
-    expect(boardActions.updateAssignment).toHaveBeenCalledWith("e1", "p1", weekDates.Tuesday, "week-1", "full_day");
+    expect(boardActions.setEmployeeDay).toHaveBeenCalledWith("e1", weekDates.Tuesday, "week-1", [siteSeg("p1")]);
 
     await user.click(within(pool()).getByText("Bob"));
     await user.click(within(document.body).getByRole("checkbox", { name: "wholeWeek" }));
     await user.click(cell("p2", "Monday"));
     for (const day of ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday"] as const) {
-      expect(boardActions.updateAssignment).toHaveBeenCalledWith("e2", "p2", weekDates[day], "week-1", "full_day");
+      expect(boardActions.setEmployeeDay).toHaveBeenCalledWith("e2", weekDates[day], "week-1", [siteSeg("p2")]);
     }
   });
 
-  it("saves a note for one half only", async () => {
+  it("saves a note for one part of the day only", async () => {
     commentActions.addComment.mockResolvedValue({
-      id: "c1", text: "Doctor at 14:00", authorId: "u1", authorName: "Me", createdAtIso: new Date().toISOString(), canDelete: true, dayPart: "after_lunch",
+      id: "c1", text: "Doctor at 14:00", authorId: "u1", authorName: "Me", createdAtIso: new Date().toISOString(), canDelete: true, span: PM,
     });
     const user = userEvent.setup();
-    render(<BoardClient {...baseProps} dbAssignments={[assignment("e1", "p1", "Monday")]} />);
+    render(<BoardClient {...baseProps} dbSegments={[segment("e1", "p1", "Monday", AM), segment("e1", "p2", "Monday", PM)]} />);
 
-    await user.click(within(cell("p1", "Monday")).getByText("Alice"));
+    await user.click(within(cell("p2", "Monday")).getByText("Alice"));
     await user.click(within(popover()).getByRole("button", { name: "notes" }));
-    await user.click(within(popover()).getByRole("button", { name: "pm" }));
+    // The part's own span is the default scope; the whole day is the alternative.
+    expect(within(popover()).getByRole("button", { name: formatSpan(PM, START, "en-GB") })).toHaveAttribute("aria-pressed", "true");
     await user.type(within(popover()).getByRole("textbox"), "Doctor at 14:00{Enter}");
 
-    expect(commentActions.addComment).toHaveBeenCalledWith("e1", weekDates.Monday, "Doctor at 14:00", "after_lunch");
+    expect(commentActions.addComment).toHaveBeenCalledWith("e1", weekDates.Monday, "Doctor at 14:00", PM);
     expect(await within(popover()).findByText("Doctor at 14:00")).toBeInTheDocument();
-    expect(within(cell("p1", "Monday")).getByTitle(tp("notesCount", { count: 1 }))).toBeInTheDocument();
+    expect(within(cell("p2", "Monday")).getByTitle(tp("notesCount", { count: 1 }))).toBeInTheDocument();
+    expect(within(cell("p1", "Monday")).queryByTitle(tp("notesCount", { count: 1 }))).not.toBeInTheDocument();
+  });
+});
+
+describe("BoardClient — absence rows", () => {
+  const absence = (employeeId: string, kind: string, day: keyof typeof weekDates, span = FULL): DaySegmentRecord =>
+    ({ employeeId, projectId: null, date: new Date(weekDates[day]), kind, ...span });
+
+  it("lists absent people under the sites, one row per kind, School only with apprentices", () => {
+    render(<BoardClient {...baseProps} dbSegments={[absence("e1", "sick", "Monday"), absence("e2", "vacation", "Tuesday", PM)]} />);
+    const absCell = (kind: string, day: string) => document.querySelector(`[data-rfd-droppable-id="absent:${kind}-${day}"]`) as HTMLElement;
+    expect(within(absCell("sick", "Monday")).getByText("Alice")).toBeInTheDocument();
+    expect(within(absCell("vacation", "Tuesday")).getByText("Bob")).toBeInTheDocument();
+    expect(within(absCell("vacation", "Tuesday")).getByText(short(PM))).toBeInTheDocument();
+    expect(row("absent:school")).not.toBeNull(); // Bob is an apprentice
+  });
+
+  it("hides the School row when nobody is an apprentice", () => {
+    render(<BoardClient {...baseProps} dbEmployees={[employees[0]!]} />);
+    expect(row("absent:school")).toBeNull();
+    expect(row("absent:sick")).not.toBeNull();
+  });
+
+  it("clicking someone in an absence row opens the absence menu", async () => {
+    const user = userEvent.setup();
+    render(<BoardClient {...baseProps} dbSegments={[absence("e1", "sick", "Monday")]} />);
+    await user.click(within(row("absent:sick")).getByText("Alice"));
+    await user.click(within(popover()).getByRole("button", { name: "removeAbsence" }));
+    expect(boardActions.setEmployeeDay).toHaveBeenCalledWith("e1", weekDates.Monday, "week-1", []);
+  });
+});
+
+describe("BoardClient — day editor", () => {
+  it("splits a day into free-length parts and saves it as one edit", async () => {
+    const user = userEvent.setup();
+    render(<BoardClient {...baseProps} dbSegments={[segment("e1", "p1", "Monday")]} />);
+
+    await user.click(within(cell("p1", "Monday")).getByText("Alice"));
+    await user.click(within(popover()).getByRole("button", { name: "splitDay" }));
+    const editor = () => within(document.querySelector(".gb-ed") as HTMLElement);
+
+    await user.click(editor().getByRole("button", { name: "presetHalves" }));
+    // Morning half an hour longer, afternoon onto Site Two.
+    await user.click(editor().getByRole("button", { name: tp("editorLonger", { n: 1 }) }));
+    await user.click(editor().getByRole("button", { name: tp("editorPartKind", { n: 2, kind: "free" }) }));
+    await user.click(editor().getByRole("option", { name: "Site Two" }));
+    expect(boardActions.setEmployeeDay).not.toHaveBeenCalled();
+    await user.click(editor().getByRole("button", { name: "save" }));
+
+    const morning = { startMin: 0, endMin: 270 }, afternoon = { startMin: 270, endMin: DAY };
+    expect(boardActions.setEmployeeDay).toHaveBeenCalledTimes(1);
+    expect(boardActions.setEmployeeDay).toHaveBeenCalledWith("e1", weekDates.Monday, "week-1", [siteSeg("p1", morning), siteSeg("p2", afternoon)]);
+    expect(document.querySelector(".gb-ed")).toBeNull();
+    expect(within(cell("p1", "Monday")).getByText(short(morning))).toBeInTheDocument();
+    expect(within(cell("p2", "Monday")).getByText(short(afternoon))).toBeInTheDocument();
+
+    // One undo step brings the whole earlier day back.
+    await user.click(within(document.body).getByRole("button", { name: "undo" }));
+    await waitFor(() => expect(boardActions.setEmployeeDay).toHaveBeenLastCalledWith("e1", weekDates.Monday, "week-1", [siteSeg("p1")]));
+    expect(within(cell("p2", "Monday")).queryByText("Alice")).not.toBeInTheDocument();
+  });
+
+  it("refuses a fifth part and keeps the day unchanged", async () => {
+    const user = userEvent.setup();
+    // Four parts already: site, free gap, site, free gap.
+    render(
+      <BoardClient
+        {...baseProps}
+        dbSegments={[segment("e1", "p1", "Monday", { startMin: 0, endMin: 120 }), segment("e1", "p2", "Monday", { startMin: 240, endMin: 360 })]}
+      />,
+    );
+    await user.click(within(cell("p1", "Monday")).getByText("Alice"));
+    // With more than two parts the button reads "Edit day" instead of "Split day".
+    await user.click(within(popover()).getByRole("button", { name: "editDay" }));
+    const editor = within(document.querySelector(".gb-ed") as HTMLElement);
+    expect(editor.getByRole("button", { name: "editorAdd" })).toBeDisabled();
   });
 });
 
 describe("BoardClient — people view", () => {
   it("marks someone sick for the whole week from their name", async () => {
     const user = userEvent.setup();
-    render(<BoardClient {...baseProps} dbAssignments={[assignment("e1", "p1", "Monday")]} />);
+    render(<BoardClient {...baseProps} dbSegments={[segment("e1", "p1", "Monday")]} />);
 
     await user.click(within(document.body).getByRole("button", { name: "viewPeople" }));
     await user.click(within(row("e1")).getByText("Alice"));
     await user.click(within(popover()).getByRole("button", { name: "sickAllWeek" }));
 
     for (const day of ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday"] as const) {
-      expect(boardActions.setAvailability).toHaveBeenCalledWith("e1", weekDates[day], "week-1", "sick", "full_day");
+      expect(boardActions.setEmployeeDay).toHaveBeenCalledWith("e1", weekDates[day], "week-1", [absentSeg("sick")]);
     }
     expect(within(row("e1")).getAllByText("absence_sick")).toHaveLength(5);
     expect(document.body).toHaveTextContent(tp("toastWeekAbsent", { name: "Alice", status: "absence_sick", replaced: 1 }));
@@ -314,7 +400,7 @@ describe("BoardClient — people view", () => {
 describe("BoardClient — day menu", () => {
   it("copies a day after the site-selection dialog is confirmed", async () => {
     const user = userEvent.setup();
-    render(<BoardClient {...baseProps} dbAssignments={[assignment("e1", "p1", "Monday")]} />);
+    render(<BoardClient {...baseProps} dbSegments={[segment("e1", "p1", "Monday")]} />);
 
     await user.click(within(document.body).getByRole("button", { name: tp("dayMenu", { day: "Tuesday" }) }));
     await user.click(within(popover()).getByRole("button", { name: "Monday" }));
@@ -328,7 +414,7 @@ describe("BoardClient — day menu", () => {
 
   it("a public holiday clears the day and shows the badge", async () => {
     const user = userEvent.setup();
-    render(<BoardClient {...baseProps} dbAssignments={[assignment("e1", "p1", "Monday")]} />);
+    render(<BoardClient {...baseProps} dbSegments={[segment("e1", "p1", "Monday")]} />);
 
     await user.click(within(document.body).getByRole("button", { name: tp("dayMenu", { day: "Monday" }) }));
     await user.click(within(popover()).getByRole("button", { name: "setPublicHoliday" }));
@@ -342,7 +428,7 @@ describe("BoardClient — day menu", () => {
 describe("BoardClient — site status", () => {
   it("asks before putting a site with people on hold, then clears them", async () => {
     const user = userEvent.setup();
-    render(<BoardClient {...baseProps} dbAssignments={[assignment("e1", "p1", "Monday")]} />);
+    render(<BoardClient {...baseProps} dbSegments={[segment("e1", "p1", "Monday")]} />);
 
     await user.click(within(row("p1")).getByText("Site One"));
     await user.click(within(popover()).getByRole("button", { name: "statusName_on_hold" }));
@@ -365,7 +451,7 @@ describe("BoardClient — site status", () => {
 
   it("keeps an on-hold site that still holds people visible, without drop targets", () => {
     render(
-      <BoardClient {...baseProps} weekStatusMap={{ p1: "on_hold" }} dbAssignments={[assignment("e1", "p1", "Monday")]} />,
+      <BoardClient {...baseProps} weekStatusMap={{ p1: "on_hold" }} dbSegments={[segment("e1", "p1", "Monday")]} />,
     );
     expect(within(cell("p1", "Monday")).getByText("Alice")).toBeInTheDocument();
     expect(within(row("p1")).getByText("onHoldStillAssigned")).toBeInTheDocument();
@@ -423,11 +509,11 @@ describe("BoardClient — past-week edits", () => {
     await user.click(within(row("e1")).getByText("Alice"));
     await user.click(within(popover()).getByRole("button", { name: "vacationAllWeek" }));
 
-    expect(boardActions.setAvailability).not.toHaveBeenCalled();
+    expect(boardActions.setEmployeeDay).not.toHaveBeenCalled();
     expect(document.body).toHaveTextContent("pastWeekTitle");
 
     await user.click(within(document.body).getByRole("button", { name: "pastWeekConfirm" }));
-    expect(boardActions.setAvailability).toHaveBeenCalledTimes(5);
+    expect(boardActions.setEmployeeDay).toHaveBeenCalledTimes(5);
     expect(document.body).not.toHaveTextContent("pastWeekTitle");
   });
 });
@@ -453,7 +539,7 @@ describe("BoardClient — phone layout", () => {
       expect(popover()).toHaveClass("sheet");
       await user.click(within(popover()).getByRole("option", { name: /Site Two/ }));
 
-      expect(boardActions.updateAssignment).toHaveBeenCalledWith("e1", "p2", weekDates.Monday, "week-1", "full_day");
+      expect(boardActions.setEmployeeDay).toHaveBeenCalledWith("e1", weekDates.Monday, "week-1", [siteSeg("p2")]);
     } finally {
       // jsdom has no matchMedia of its own; remove ours so other tests get the desktop layout.
       Reflect.deleteProperty(window, "matchMedia");

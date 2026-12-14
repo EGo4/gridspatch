@@ -1,24 +1,11 @@
 import assert from "node:assert/strict";
 
-import {
-  deriveSlots,
-  dayStats,
-  indexEmployeeDays,
-  changedEmployeeDays,
-  sameHalf,
-} from "../src/components/board/boardModel.ts";
-import {
-  fullDayDroppableId,
-  preLunchDroppableId,
-  afterLunchDroppableId,
-  poolFullDayId,
-} from "../src/components/board/boardIds.ts";
-import { availabilityKey } from "../src/components/board/availabilityKey.ts";
-import type { Employee } from "../src/types/index.ts";
+import { buildPlan, changedDays, dayOf, dayStats, indexSiteCells, planKey, type Plan } from "../src/components/board/boardModel.ts";
+import type { Segment } from "../src/lib/daySegments.ts";
 
-const run = async (name: string, fn: () => void | Promise<void>) => {
+const run = (name: string, fn: () => void) => {
   try {
-    await fn();
+    fn();
     console.log(`PASS ${name}`);
   } catch (error) {
     console.error(`FAIL ${name}`);
@@ -26,56 +13,53 @@ const run = async (name: string, fn: () => void | Promise<void>) => {
   }
 };
 
-const emp = (id: string): Employee => ({ id, name: id, img: null, role: null });
-const alice = emp("alice");
-const bob = emp("bob");
-const cara = emp("cara");
+const DAY = 480;
+const WEEK = "2026-04-13T00:00:00.000Z";
+const site = (projectId: string, startMin: number, endMin: number): Segment => ({ startMin, endMin, kind: "site", projectId });
+const row = (employeeId: string, date: string, startMin: number, endMin: number, kind: string, projectId: string | null = null) =>
+  ({ employeeId, date: new Date(date), startMin, endMin, kind, projectId });
 
-await run("deriveSlots reads full days, halves, absences and leaves free people empty", () => {
-  const state = {
-    [fullDayDroppableId("p1", "Monday")]: [{ employee: alice, dayPart: "full_day" as const }],
-    [preLunchDroppableId("p2", "Monday")]: [{ employee: bob, dayPart: "pre_lunch" as const }],
-    [poolFullDayId("Monday")]: [{ employee: cara, dayPart: "full_day" as const }],
+run("buildPlan groups rows per person and weekday and normalizes each day", () => {
+  const plan = buildPlan([
+    row("alice", "2026-04-13", 240, 480, "site", "a"),
+    row("alice", "2026-04-13", 0, 240, "site", "a"),
+    row("bob", "2026-04-14", 0, 240, "sick"),
+  ], WEEK, DAY);
+  assert.deepEqual(dayOf(plan, "alice", "Monday"), [site("a", 0, 480)]);
+  assert.deepEqual(dayOf(plan, "bob", "Tuesday"), [{ startMin: 0, endMin: 240, kind: "sick", projectId: null }]);
+});
+
+run("buildPlan ignores rows outside the week, unknown kinds and sites without a project", () => {
+  const plan = buildPlan([
+    row("alice", "2026-04-20", 0, 480, "site", "a"),
+    row("alice", "2026-04-13", 0, 480, "bogus"),
+    row("alice", "2026-04-14", 0, 480, "site", null),
+  ], WEEK, DAY);
+  assert.deepEqual(plan, {});
+});
+
+run("indexSiteCells lists every site segment under its site and day", () => {
+  const plan: Plan = {
+    [planKey("alice", "Monday")]: [site("a", 0, 240), site("b", 240, 480)],
+    [planKey("bob", "Monday")]: [site("a", 0, 480)],
   };
-  const availability = { [availabilityKey("bob", "Monday", "after_lunch")]: "sick" as const };
-  const slots = deriveSlots(state, availability, ["alice", "bob", "cara"]);
-
-  assert.deepEqual(slots.alice!.Monday, { am: { kind: "site", projectId: "p1" }, pm: { kind: "site", projectId: "p1" } });
-  assert.deepEqual(slots.bob!.Monday, { am: { kind: "site", projectId: "p2" }, pm: { kind: "absent", status: "sick" } });
-  assert.deepEqual(slots.cara!.Monday, { am: null, pm: null });
-  assert.deepEqual(slots.alice!.Tuesday, { am: null, pm: null });
+  const cells = indexSiteCells(plan);
+  assert.deepEqual(cells.get("a|Monday")?.map((c) => c.employeeId), ["alice", "bob"]);
+  assert.deepEqual(cells.get("b|Monday"), [{ employeeId: "alice", segment: site("b", 240, 480) }]);
 });
 
-await run("dayStats counts each half as half a person-day", () => {
-  const state = { [afterLunchDroppableId("p1", "Monday")]: [{ employee: alice, dayPart: "after_lunch" as const }] };
-  const availability = { [availabilityKey("bob", "Monday", "full_day")]: "vacation" as const };
-  const stats = dayStats(deriveSlots(state, availability, ["alice", "bob", "cara"]), "Monday");
-  assert.deepEqual(stats, { planned: 0.5, free: 1.5, sick: 0, vacation: 1, school: 0 });
+run("dayStats counts person-days by minutes, including free gaps", () => {
+  const plan: Plan = {
+    [planKey("alice", "Monday")]: [site("a", 0, 120), { startMin: 120, endMin: 240, kind: "sick", projectId: null }],
+  };
+  assert.deepEqual(dayStats(plan, ["alice", "bob"], "Monday", DAY), { planned: 0.25, free: 1.5, sick: 0.25, vacation: 0, school: 0 });
 });
 
-await run("changedEmployeeDays finds exactly the touched days and returns their earlier rows", () => {
-  const before = indexEmployeeDays(
-    { [fullDayDroppableId("p1", "Monday")]: [{ employee: alice, dayPart: "full_day" }] },
-    {},
-  );
-  const after = indexEmployeeDays(
-    {
-      [preLunchDroppableId("p1", "Monday")]: [{ employee: alice, dayPart: "pre_lunch" }],
-      [afterLunchDroppableId("p2", "Monday")]: [{ employee: alice, dayPart: "after_lunch" }],
-    },
-    { [availabilityKey("bob", "Tuesday", "full_day")]: "sick" },
-  );
-  const changed = changedEmployeeDays(before, after).sort((a, b) => a.employeeId.localeCompare(b.employeeId));
-  assert.deepEqual(changed, [
-    { employeeId: "alice", day: "Monday", state: { assignments: [{ dayPart: "full_day", projectId: "p1" }], absences: [] } },
-    { employeeId: "bob", day: "Tuesday", state: { assignments: [], absences: [] } },
+run("changedDays reports differing days with their segments from before", () => {
+  const before: Plan = { [planKey("alice", "Monday")]: [site("a", 0, 480)], [planKey("bob", "Monday")]: [site("a", 0, 480)] };
+  const after: Plan = { [planKey("alice", "Monday")]: [site("b", 0, 480)], [planKey("bob", "Monday")]: [site("a", 0, 480)], [planKey("carl", "Friday")]: [site("a", 0, 240)] };
+  assert.deepEqual(changedDays(before, after), [
+    { employeeId: "alice", day: "Monday", segments: [site("a", 0, 480)] },
+    { employeeId: "carl", day: "Friday", segments: [] },
   ]);
-  assert.deepEqual(changedEmployeeDays(after, after), []);
-});
-
-await run("sameHalf compares sites by id and absences by status", () => {
-  assert.equal(sameHalf({ kind: "site", projectId: "a" }, { kind: "site", projectId: "a" }), true);
-  assert.equal(sameHalf({ kind: "site", projectId: "a" }, { kind: "site", projectId: "b" }), false);
-  assert.equal(sameHalf({ kind: "absent", status: "sick" }, { kind: "site", projectId: "a" }), false);
-  assert.equal(sameHalf(null, null), true);
 });

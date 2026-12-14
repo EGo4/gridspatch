@@ -343,6 +343,38 @@ html {
   --pm-text:        color-mix(in srgb, var(--pm-hue) 70%, black);
 }
 
+/* ── Site colours ──────────────────────────────────────────────────────────── */
+/*
+ * One colour per site, picked by hashing its id (siteColor.ts). The board
+ * mixes them with the surface: a tinted row in the Sites view, muted slots in
+ * the People view. Keep the count in step with SITE_COLOR_COUNT.
+ */
+[data-theme="dark"] {
+  --site-0: #6b9cf5;
+  --site-1: #f0954a;
+  --site-2: #4cc38a;
+  --site-3: #e46aa3;
+  --site-4: #3fb8d0;
+  --site-5: #9cc43f;
+  --site-6: #d2a24c;
+  --site-7: #8b8cf6;
+  --site-8: #b67ef0;
+  --site-9: #3fbfae;
+}
+
+[data-theme="light"] {
+  --site-0: #2563eb;
+  --site-1: #ea580c;
+  --site-2: #16a34a;
+  --site-3: #db2777;
+  --site-4: #0891b2;
+  --site-5: #65a30d;
+  --site-6: #a16207;
+  --site-7: #4f46e5;
+  --site-8: #9333ea;
+  --site-9: #0d9488;
+}
+
 /* ── Site-day copy popover ───────────────────────────────────────────────────── */
 .site-picker {
   position: fixed;

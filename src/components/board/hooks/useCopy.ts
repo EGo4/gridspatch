@@ -8,42 +8,41 @@
 // (same server implementation) for persistence — variant 1 (the dialog)
 // passes whichever sites the planner checked, variant 2 (the per-site cell
 // control) always passes a single-element list. Neither variant copies
-// availability (sick/vacation/school) — see copyWeekAssignments below for
-// why that's also true for the week-copy path.
+// absences (sick/vacation/school), and the week copy doesn't either.
 
 import { useEffect, useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
-import { fullDayDroppableId, preLunchDroppableId, afterLunchDroppableId } from "../boardIds";
 import { applyScopedDayCopy } from "../copyScoped";
-import type { AvailabilityStatus, EmployeeEntry, SiteDayCopyTarget } from "../types";
+import type { CellEntry, Plan } from "../boardModel";
+import type { SiteDayCopyTarget } from "../types";
 import type { DayName } from "~/lib/constants";
-import type { Assignment, BoardWeek, Employee, Project } from "~/types";
+import type { BoardWeek, DaySegmentRecord, Employee } from "~/types";
 import { copyDayAssignments, copySiteDayAssignments, copyWeekAssignments } from "~/server/actions/board";
 
 type UseCopyArgs = {
-  dbProjects: Project[];
   dbEmployees: Employee[];
-  dbAssignments: Assignment[];
+  dbSegments: DaySegmentRecord[];
   weeks: BoardWeek[];
   selectedWeek: BoardWeek;
   weekDates: Record<DayName, string>;
-  assignmentsState: Record<string, EmployeeEntry[]>;
-  setAssignmentsState: React.Dispatch<React.SetStateAction<Record<string, EmployeeEntry[]>>>;
-  availability: Record<string, AvailabilityStatus>;
+  dayLen: number;
+  planRef: React.MutableRefObject<Plan>;
+  setPlan: (plan: Plan) => void;
+  siteCells: Map<string, CellEntry[]>;
   enqueue: (label: string, run: () => Promise<unknown>) => void;
   confirmPastEdit: (action: () => void | Promise<void>) => void;
 };
 
 export function useCopy({
-  dbProjects,
   dbEmployees,
-  dbAssignments,
+  dbSegments,
   weeks,
   selectedWeek,
   weekDates,
-  assignmentsState,
-  setAssignmentsState,
-  availability,
+  dayLen,
+  planRef,
+  setPlan,
+  siteCells,
   enqueue,
   confirmPastEdit,
 }: UseCopyArgs) {
@@ -94,14 +93,12 @@ export function useCopy({
     return weeks.find((w) => new Date(w.startDateIso).getTime() < selectedStart) ?? null;
   }, [weeks, selectedWeek.startDateIso]);
 
-  const targetWeekHasAssignments = dbAssignments.some((a) => a.projectId !== null);
+  const targetWeekHasAssignments = dbSegments.some((s) => s.kind === "site");
 
   // ── Site-selective day copy (variant 1: dialog over every visible site) ───
 
-  const projectDayCount = (projectId: string, day: string): number =>
-    (assignmentsState[fullDayDroppableId(projectId, day)] ?? []).length +
-    (assignmentsState[preLunchDroppableId(projectId, day)] ?? []).length +
-    (assignmentsState[afterLunchDroppableId(projectId, day)] ?? []).length;
+  const projectDayCount = (projectId: string, day: string): number => (siteCells.get(`${projectId}|${day}`) ?? []).length;
+  const employeeIds = dbEmployees.map((e) => e.id);
 
   // Opens the site-selection dialog instead of copying immediately — replaces
   // the old unconditional overwrite-confirm modal.
@@ -120,16 +117,8 @@ export function useCopy({
     if (!siteCopyDialog || projectIds.length === 0) return;
     const { sourceDay, targetDay } = siteCopyDialog;
     confirmPastEdit(() => {
-      const { state, skipped } = applyScopedDayCopy(
-        assignmentsState,
-        dbProjects,
-        dbEmployees,
-        availability,
-        projectIds,
-        sourceDay,
-        targetDay,
-      );
-      setAssignmentsState(state);
+      const { plan, skipped } = applyScopedDayCopy(planRef.current, employeeIds, projectIds, sourceDay, targetDay, dayLen);
+      setPlan(plan);
       setSiteCopyResult(skipped);
 
       const sourceDateIso = weekDates[sourceDay as DayName];
@@ -157,16 +146,8 @@ export function useCopy({
 
   const copySiteDay = (projectId: string, sourceDay: string, targetDay: string) => {
     confirmPastEdit(() => {
-      const { state, skipped } = applyScopedDayCopy(
-        assignmentsState,
-        dbProjects,
-        dbEmployees,
-        availability,
-        [projectId],
-        sourceDay,
-        targetDay,
-      );
-      setAssignmentsState(state);
+      const { plan, skipped } = applyScopedDayCopy(planRef.current, employeeIds, [projectId], sourceDay, targetDay, dayLen);
+      setPlan(plan);
       setSiteDayCopyConfirm(null);
       // Nothing to report — close immediately. Otherwise keep the popover
       // open showing the skipped count until the planner dismisses it.

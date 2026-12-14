@@ -4,8 +4,9 @@ import { headers } from "next/headers";
 import { auth } from "~/server/better-auth";
 import { db } from "~/server/db";
 import { isAdmin } from "~/server/better-auth/roles";
-import { zDateIso, zDayPart, zId, zShortText } from "~/server/validation";
-import type { DayPart } from "~/types";
+import { z } from "zod";
+import { zDateIso, zId, zShortText } from "~/server/validation";
+import { MAX_MINUTES, type Span } from "~/lib/daySegments";
 
 export type EmployeeDayCommentDto = {
   id: string;
@@ -14,11 +15,18 @@ export type EmployeeDayCommentDto = {
   authorName: string;
   createdAtIso: string;
   canDelete: boolean;
-  /** null = whole day, otherwise the half the note is about. */
-  dayPart: Exclude<DayPart, "full_day"> | null;
+  /** null = whole day, otherwise the span (minutes from workday start) the note is about. */
+  span: Span | null;
 };
 
-const zNoteHalf = zDayPart.exclude(["full_day"]).nullable();
+const zMinute = z.number().int().min(0).max(MAX_MINUTES);
+const zNoteSpan = z
+  .object({ startMin: zMinute, endMin: zMinute })
+  .refine((s) => s.endMin > s.startMin, { message: "Empty span" })
+  .nullable();
+
+const spanOf = (c: { startMin: number | null; endMin: number | null }): Span | null =>
+  c.startMin === null || c.endMin === null ? null : { startMin: c.startMin, endMin: c.endMin };
 
 const getRequiredSession = async () => {
   const session = await auth.api.getSession({ headers: await headers() });
@@ -44,7 +52,7 @@ export async function listComments(employeeId: string, dateIso: string): Promise
     authorName: c.author.name,
     createdAtIso: c.createdAt.toISOString(),
     canDelete: isAdmin(session.user.role) || c.authorId === session.user.id,
-    dayPart: c.dayPart === "full_day" ? null : c.dayPart,
+    span: spanOf(c),
   }));
 }
 
@@ -52,17 +60,17 @@ export async function addComment(
   employeeId: string,
   dateIso: string,
   text: string,
-  dayPart: Exclude<DayPart, "full_day"> | null = null,
+  span: Span | null = null,
 ): Promise<EmployeeDayCommentDto> {
   const session = await getRequiredSession();
   employeeId = zId.parse(employeeId);
   const date = new Date(zDateIso.parse(dateIso));
   const trimmed = zShortText.parse(text);
   if (!trimmed) throw new Error("Comment text is required");
-  dayPart = zNoteHalf.parse(dayPart);
+  span = zNoteSpan.parse(span);
 
   const created = await db.employeeDayComment.create({
-    data: { employeeId, date, authorId: session.user.id, text: trimmed, dayPart },
+    data: { employeeId, date, authorId: session.user.id, text: trimmed, startMin: span?.startMin ?? null, endMin: span?.endMin ?? null },
     include: { author: { select: { name: true } } },
   });
 
@@ -73,7 +81,7 @@ export async function addComment(
     authorName: created.author.name,
     createdAtIso: created.createdAt.toISOString(),
     canDelete: true,
-    dayPart: created.dayPart === "full_day" ? null : created.dayPart,
+    span: spanOf(created),
   };
 }
 

@@ -1,19 +1,18 @@
 import assert from "node:assert/strict";
 
 import {
-  updateAssignment,
-  splitAssignment,
-  mergeAssignment,
-  setAvailability,
-  clearAvailability,
-  copyWeekAssignments,
+  clearHoliday,
+  clearProjectAssignmentsForWeek,
   copyDayAssignments,
   copySiteDayAssignments,
-  restoreEmployeeDay,
+  copyWeekAssignments,
+  setEmployeeDay,
+  setHoliday,
   type BoardMutationDb,
+  type SegmentRow,
 } from "../src/server/services/boardMutations.ts";
 
-const run = async (name: string, fn: () => void | Promise<void>) => {
+const run = async (name: string, fn: () => Promise<void>) => {
   try {
     await fn();
     console.log(`PASS ${name}`);
@@ -23,437 +22,167 @@ const run = async (name: string, fn: () => void | Promise<void>) => {
   }
 };
 
-type Row = Record<string, unknown>;
+const DAY = 480;
+const MON = "2026-04-13T00:00:00.000Z";
+const TUE = "2026-04-14T00:00:00.000Z";
+const NEXT_MON = "2026-04-20T00:00:00.000Z";
 
-const valueEquals = (a: unknown, b: unknown): boolean => {
-  if (a instanceof Date && b instanceof Date) return a.getTime() === b.getTime();
-  return a === b;
-};
+const same = (a: unknown, b: unknown) => (a instanceof Date && b instanceof Date ? a.getTime() === b.getTime() : a === b);
 
-const matchesWhere = (where: Row) => (row: Row): boolean => {
-  for (const [key, value] of Object.entries(where)) {
-    if (key === "NOT") {
-      const notClause = value as Row;
-      for (const [nk, nv] of Object.entries(notClause)) {
-        if (valueEquals(row[nk], nv)) return false;
-      }
-      continue;
+const matches = (where: Record<string, unknown>) => (row: SegmentRow) =>
+  Object.entries(where).every(([key, value]) => {
+    const field = (row as Record<string, unknown>)[key];
+    if (value && typeof value === "object" && !(value instanceof Date) && "in" in value) {
+      return (value as { in: unknown[] }).in.some((v) => same(field, v));
     }
-    if (value && typeof value === "object" && !(value instanceof Date) && "in" in (value as Row)) {
-      const options = (value as { in: unknown[] }).in;
-      if (!options.some((opt) => valueEquals(row[key], opt))) return false;
-      continue;
-    }
-    if (!valueEquals(row[key], value)) return false;
-  }
-  return true;
-};
+    return same(field, value);
+  });
 
 /**
- * In-memory stand-in for the real Prisma client, mirroring the two invariants
- * that matter for these tests: deleteMany/findMany filter with plain equality
- * (Dates compared by value, `NOT` for exclusion), and createMany with
- * skipDuplicates silently drops a row that collides on [employeeId, date, dayPart]
- * — the actual composite unique constraint on Assignment — rather than throwing.
+ * In-memory stand-in for Prisma with the database's own guarantees: createMany
+ * rejects a row that overlaps another of the same person and date (the
+ * EXCLUDE constraint) or collides on [employeeId, date, startMin].
  */
-class FakeBoardDb implements BoardMutationDb {
-  assignments: Row[] = [];
-  availabilities: Row[] = [];
-  holidays: Row[] = [];
+class FakeDb implements BoardMutationDb {
+  rows: SegmentRow[] = [];
+  holidays = new Map<number, string>();
 
-  assignment = {
-    findMany: async ({ where }: { where: Row }) => this.assignments.filter(matchesWhere(where)) as never,
-    deleteMany: async ({ where }: { where: Row }) => {
-      const before = this.assignments.length;
-      this.assignments = this.assignments.filter((row) => !matchesWhere(where)(row));
-      return { count: before - this.assignments.length };
+  daySegment = {
+    findMany: async ({ where }: { where: Record<string, unknown> }) => this.rows.filter(matches(where)).map((r) => ({ ...r })),
+    deleteMany: async ({ where }: { where: Record<string, unknown> }) => {
+      const before = this.rows.length;
+      this.rows = this.rows.filter((r) => !matches(where)(r));
+      return { count: before - this.rows.length };
     },
-    upsert: async ({ where, update, create }: { where: { employeeId_date_dayPart: Row }; update: Row; create: Row }) => {
-      const key = where.employeeId_date_dayPart;
-      const idx = this.assignments.findIndex(
-        (row) =>
-          row.employeeId === key.employeeId &&
-          valueEquals(row.date, key.date) &&
-          row.dayPart === key.dayPart,
-      );
-      if (idx >= 0) {
-        this.assignments[idx] = { ...this.assignments[idx], ...update };
-        return this.assignments[idx] as never;
+    createMany: async ({ data }: { data: SegmentRow[] }) => {
+      for (const r of data) {
+        const clash = this.rows.some((o) => o.employeeId === r.employeeId && same(o.date, r.date) && o.startMin < r.endMin && r.startMin < o.endMin);
+        if (clash) throw new Error(`overlap for ${r.employeeId} at ${r.startMin}`);
+        this.rows.push({ ...r });
       }
-      this.assignments.push(create);
-      return create as never;
-    },
-    createMany: async ({ data }: { data: Row[]; skipDuplicates: true }) => {
-      let count = 0;
-      for (const row of data) {
-        const exists = this.assignments.some(
-          (existing) =>
-            existing.employeeId === row.employeeId &&
-            valueEquals(existing.date, row.date) &&
-            existing.dayPart === row.dayPart,
-        );
-        if (exists) continue; // skipDuplicates: true
-        this.assignments.push(row);
-        count++;
-      }
-      return { count };
-    },
-  };
-
-  availability = {
-    findMany: async ({ where }: { where: Row }) => this.availabilities.filter(matchesWhere(where)) as never,
-    upsert: async ({ where, update, create }: { where: { employeeId_date_dayPart: Row }; update: Row; create: Row }) => {
-      const key = where.employeeId_date_dayPart;
-      const idx = this.availabilities.findIndex(
-        (row) =>
-          row.employeeId === key.employeeId &&
-          valueEquals(row.date, key.date) &&
-          row.dayPart === key.dayPart,
-      );
-      if (idx >= 0) {
-        this.availabilities[idx] = { ...this.availabilities[idx], ...update };
-        return this.availabilities[idx] as never;
-      }
-      this.availabilities.push(create);
-      return create as never;
-    },
-    deleteMany: async ({ where }: { where: Row }) => {
-      const before = this.availabilities.length;
-      this.availabilities = this.availabilities.filter((row) => !matchesWhere(where)(row));
-      return { count: before - this.availabilities.length };
+      return { count: data.length };
     },
   };
 
   holiday = {
-    upsert: async ({ where, update, create }: { where: { date: Date }; update: Row; create: Row }) => {
-      const idx = this.holidays.findIndex((row) => valueEquals(row.date, where.date));
-      if (idx >= 0) {
-        this.holidays[idx] = { ...this.holidays[idx], ...update };
-        return this.holidays[idx] as never;
-      }
-      this.holidays.push(create);
-      return create as never;
+    upsert: async ({ create }: { where: { date: Date }; update: { type: "public_holiday" | "company_holiday" }; create: { date: Date; type: string } }) => {
+      this.holidays.set(create.date.getTime(), create.type);
+      return create;
     },
     delete: async ({ where }: { where: { date: Date } }) => {
-      const idx = this.holidays.findIndex((row) => valueEquals(row.date, where.date));
-      const [removed] = this.holidays.splice(idx, 1);
-      return removed as never;
+      const type = this.holidays.get(where.date.getTime()) ?? "";
+      this.holidays.delete(where.date.getTime());
+      return { date: where.date, type };
     },
   };
+
+  add(employeeId: string, dateIso: string, weekId: string, startMin: number, endMin: number, kind: string, projectId: string | null = null) {
+    this.rows.push({ employeeId, date: new Date(dateIso), weekId, startMin, endMin, kind, projectId });
+  }
+
+  day(employeeId: string, dateIso: string) {
+    return this.rows
+      .filter((r) => r.employeeId === employeeId && same(r.date, new Date(dateIso)))
+      .sort((a, b) => a.startMin - b.startMin)
+      .map((r) => `${r.startMin}-${r.endMin} ${r.kind}${r.projectId ? `:${r.projectId}` : ""}`);
+  }
 }
 
-const DAY = "2026-04-13T00:00:00.000Z";
-const WEEK = "week-1";
-
-await run("split then merge round-trips back to a single full_day row", async () => {
-  const db = new FakeBoardDb();
-  await updateAssignment(db, "e1", "p1", DAY, WEEK, "full_day");
-
-  await splitAssignment(db, "e1", "p1", DAY, WEEK);
-  assert.deepEqual(
-    db.assignments.map((a) => a.dayPart).sort(),
-    ["after_lunch", "pre_lunch"],
-  );
-
-  await mergeAssignment(db, "e1", "p1", DAY, WEEK);
-  assert.equal(db.assignments.length, 1);
-  assert.equal(db.assignments[0]!.dayPart, "full_day");
-  assert.equal(db.assignments[0]!.projectId, "p1");
-});
-
-await run("marking an absence clears exactly that day's assignments and no more", async () => {
-  const db = new FakeBoardDb();
-  const otherDay = "2026-04-14T00:00:00.000Z";
-  await updateAssignment(db, "e1", "p1", DAY, WEEK, "full_day");
-  await updateAssignment(db, "e1", "p1", otherDay, WEEK, "full_day");
-  await updateAssignment(db, "e2", "p1", DAY, WEEK, "full_day"); // different employee, same day
-
-  await setAvailability(db, "e1", DAY, WEEK, "sick");
-
-  assert.deepEqual(
-    db.assignments.map((a) => `${a.employeeId}:${(a.date as Date).toISOString()}`).sort(),
-    [`e1:${otherDay}`, `e2:${DAY}`],
-  );
-  assert.equal(db.availabilities.length, 1);
-  assert.equal(db.availabilities[0]!.employeeId, "e1");
-});
-
-await run("marking one half sick converts a full_day assignment into the surviving half", async () => {
-  const db = new FakeBoardDb();
-  await updateAssignment(db, "e1", "p1", DAY, WEEK, "full_day");
-
-  await setAvailability(db, "e1", DAY, WEEK, "sick", "pre_lunch");
-
-  assert.deepEqual(
-    db.assignments.map((a) => ({ dayPart: a.dayPart, projectId: a.projectId })),
-    [{ dayPart: "after_lunch", projectId: "p1" }],
-  );
-  assert.deepEqual(
-    db.availabilities.map((a) => ({ dayPart: a.dayPart, status: a.status })),
-    [{ dayPart: "pre_lunch", status: "sick" }],
-  );
-});
-
-await run("marking the second half with the same status collapses to one full_day absence, no assignment left", async () => {
-  const db = new FakeBoardDb();
-  await updateAssignment(db, "e1", "p1", DAY, WEEK, "full_day");
-  await setAvailability(db, "e1", DAY, WEEK, "sick", "pre_lunch");
-
-  await setAvailability(db, "e1", DAY, WEEK, "sick", "after_lunch");
-
-  assert.equal(db.assignments.filter((a) => a.employeeId === "e1").length, 0);
-  assert.deepEqual(
-    db.availabilities.map((a) => ({ dayPart: a.dayPart, status: a.status })),
-    [{ dayPart: "full_day", status: "sick" }],
-  );
-});
-
-await run("marking the second half with a different status keeps two half-day records", async () => {
-  const db = new FakeBoardDb();
-  await updateAssignment(db, "e1", "p1", DAY, WEEK, "full_day");
-  await setAvailability(db, "e1", DAY, WEEK, "sick", "pre_lunch");
-
-  await setAvailability(db, "e1", DAY, WEEK, "vacation", "after_lunch");
-
-  assert.equal(db.assignments.filter((a) => a.employeeId === "e1").length, 0);
-  assert.deepEqual(
-    db.availabilities
-      .map((a) => ({ dayPart: String(a.dayPart), status: a.status }))
-      .sort((a, b) => a.dayPart.localeCompare(b.dayPart)),
-    [
-      { dayPart: "after_lunch", status: "vacation" },
-      { dayPart: "pre_lunch", status: "sick" },
-    ],
-  );
-});
-
-await run("marking a full day as school clears assignments and records a school absence", async () => {
-  const db = new FakeBoardDb();
-  await updateAssignment(db, "e1", "p1", DAY, WEEK, "full_day");
-
-  await setAvailability(db, "e1", DAY, WEEK, "school");
-
-  assert.equal(db.assignments.filter((a) => a.employeeId === "e1").length, 0);
-  assert.deepEqual(
-    db.availabilities.map((a) => ({ dayPart: a.dayPart, status: a.status })),
-    [{ dayPart: "full_day", status: "school" }],
-  );
-});
-
-await run("clearAvailability removes only the matching dayPart", async () => {
-  const db = new FakeBoardDb();
-  await setAvailability(db, "e1", DAY, WEEK, "sick", "pre_lunch");
-  await setAvailability(db, "e1", DAY, WEEK, "vacation", "after_lunch");
-  assert.equal(db.availabilities.length, 2);
-
-  await clearAvailability(db, "e1", DAY, "pre_lunch");
-
-  assert.equal(db.availabilities.length, 1);
-  assert.equal(db.availabilities[0]!.dayPart, "after_lunch");
-});
-
-await run("copyDayAssignments overwrites existing target-day project assignments", async () => {
-  const db = new FakeBoardDb();
-  const sourceDay = "2026-04-13T00:00:00.000Z";
-  const targetDay = "2026-04-14T00:00:00.000Z";
-  await updateAssignment(db, "e1", "p1", sourceDay, WEEK, "full_day");
-  await updateAssignment(db, "e2", "p2", targetDay, WEEK, "full_day"); // pre-existing, should be wiped
-
-  const result = await copyDayAssignments(db, sourceDay, targetDay, WEEK);
-
-  assert.equal(result.skipped, 0);
-  const targetRows = db.assignments.filter((a) => valueEquals(a.date, new Date(targetDay)));
-  assert.deepEqual(
-    targetRows.map((a) => ({ employeeId: a.employeeId, projectId: a.projectId })),
-    [{ employeeId: "e1", projectId: "p1" }],
-  );
-  // Source day is untouched.
-  assert.equal(db.assignments.filter((a) => valueEquals(a.date, new Date(sourceDay))).length, 1);
-});
-
-await run("copyDayAssignments scoped to projectIds leaves unselected sites' target-day rows untouched", async () => {
-  const db = new FakeBoardDb();
-  const sourceDay = "2026-04-13T00:00:00.000Z";
-  const targetDay = "2026-04-14T00:00:00.000Z";
-  await updateAssignment(db, "e1", "p1", sourceDay, WEEK, "full_day"); // site A, source
-  await updateAssignment(db, "e2", "p2", sourceDay, WEEK, "full_day"); // site B, source
-  await updateAssignment(db, "e3", "p2", targetDay, WEEK, "full_day"); // site B, pre-existing on target — must survive
-
-  const result = await copyDayAssignments(db, sourceDay, targetDay, WEEK, ["p1"]);
-
-  assert.equal(result.skipped, 0);
-  const targetRows = db.assignments
-    .filter((a) => valueEquals(a.date, new Date(targetDay)))
-    .map((a) => ({ employeeId: String(a.employeeId), projectId: a.projectId }))
-    .sort((a, b) => a.employeeId.localeCompare(b.employeeId));
-  assert.deepEqual(targetRows, [
-    { employeeId: "e1", projectId: "p1" },
-    { employeeId: "e3", projectId: "p2" },
+await run("setEmployeeDay replaces the person's whole day", async () => {
+  const db = new FakeDb();
+  db.add("alice", MON, "w1", 0, 480, "site", "a");
+  db.add("bob", MON, "w1", 0, 480, "site", "a");
+  await setEmployeeDay(db, "alice", MON, "w1", [
+    { startMin: 0, endMin: 120, kind: "site", projectId: "b" },
+    { startMin: 120, endMin: 480, kind: "sick", projectId: null },
   ]);
+  assert.deepEqual(db.day("alice", MON), ["0-120 site:b", "120-480 sick"]);
+  assert.deepEqual(db.day("bob", MON), ["0-480 site:a"]);
 });
 
-await run("copyDayAssignments skips an employee already booked on an unselected site on the target day", async () => {
-  const db = new FakeBoardDb();
-  const sourceDay = "2026-04-13T00:00:00.000Z";
-  const targetDay = "2026-04-14T00:00:00.000Z";
-  await updateAssignment(db, "e1", "p1", sourceDay, WEEK, "full_day"); // site A, source: e1
-  await updateAssignment(db, "e1", "p2", targetDay, WEEK, "full_day"); // site B, target: e1 already booked elsewhere
-
-  const result = await copyDayAssignments(db, sourceDay, targetDay, WEEK, ["p1"]);
-
-  assert.equal(result.skipped, 1);
-  const targetRows = db.assignments.filter((a) => valueEquals(a.date, new Date(targetDay)));
-  // e1 was not stolen from site B, and no row was created for site A.
-  assert.deepEqual(targetRows.map((a) => ({ employeeId: a.employeeId, projectId: a.projectId })), [
-    { employeeId: "e1", projectId: "p2" },
-  ]);
+await run("setEmployeeDay with no segments frees the day", async () => {
+  const db = new FakeDb();
+  db.add("alice", MON, "w1", 0, 480, "site", "a");
+  await setEmployeeDay(db, "alice", MON, "w1", []);
+  assert.deepEqual(db.day("alice", MON), []);
 });
 
-await run("copyDayAssignments skips an employee absent on the target day", async () => {
-  const db = new FakeBoardDb();
-  const sourceDay = "2026-04-13T00:00:00.000Z";
-  const targetDay = "2026-04-14T00:00:00.000Z";
-  await updateAssignment(db, "e1", "p1", sourceDay, WEEK, "full_day");
-  await setAvailability(db, "e1", targetDay, WEEK, "vacation");
-
-  const result = await copyDayAssignments(db, sourceDay, targetDay, WEEK, ["p1"]);
-
-  assert.equal(result.skipped, 1);
-  assert.equal(db.assignments.filter((a) => valueEquals(a.date, new Date(targetDay))).length, 0);
+await run("copyDayAssignments copies sites into free time, keeps absences, counts skipped spans", async () => {
+  const db = new FakeDb();
+  db.add("alice", MON, "w1", 0, 240, "site", "a");
+  db.add("alice", MON, "w1", 240, 480, "site", "b");
+  db.add("alice", TUE, "w1", 0, 240, "vacation");
+  db.add("bob", MON, "w1", 0, 480, "sick");
+  const result = await copyDayAssignments(db, MON, TUE, "w1", DAY);
+  assert.deepEqual(result, { success: true, skipped: 1 });
+  assert.deepEqual(db.day("alice", TUE), ["0-240 vacation", "240-480 site:b"]);
+  assert.deepEqual(db.day("bob", TUE), [], "absences are never copied");
 });
 
-await run(
-  "copyDayAssignments skips both halves of an employee split across two sites when only one site is selected",
-  async () => {
-    const db = new FakeBoardDb();
-    const sourceDay = "2026-04-13T00:00:00.000Z";
-    const targetDay = "2026-04-14T00:00:00.000Z";
-    await updateAssignment(db, "e1", "p1", sourceDay, WEEK, "pre_lunch"); // AM at site A
-    await updateAssignment(db, "e1", "p2", sourceDay, WEEK, "after_lunch"); // PM at site B
-
-    const result = await copyDayAssignments(db, sourceDay, targetDay, WEEK, ["p1"]);
-
-    // Only the morning row was ever a copy candidate (site B isn't in scope
-    // at all), and it's blocked because copying it alone would place e1 at
-    // site A with no record of their afternoon anywhere.
-    assert.equal(result.skipped, 1);
-    assert.equal(db.assignments.filter((a) => valueEquals(a.date, new Date(targetDay))).length, 0);
-  },
-);
-
-await run("copyDayAssignments copies both halves of a split employee when both sites are selected", async () => {
-  const db = new FakeBoardDb();
-  const sourceDay = "2026-04-13T00:00:00.000Z";
-  const targetDay = "2026-04-14T00:00:00.000Z";
-  await updateAssignment(db, "e1", "p1", sourceDay, WEEK, "pre_lunch");
-  await updateAssignment(db, "e1", "p2", sourceDay, WEEK, "after_lunch");
-
-  const result = await copyDayAssignments(db, sourceDay, targetDay, WEEK, ["p1", "p2"]);
-
-  assert.equal(result.skipped, 0);
-  const targetRows = db.assignments
-    .filter((a) => valueEquals(a.date, new Date(targetDay)))
-    .map((a) => ({ projectId: a.projectId, dayPart: a.dayPart }))
-    .sort((a, b) => String(a.dayPart).localeCompare(String(b.dayPart)));
-  assert.deepEqual(targetRows, [
-    { projectId: "p2", dayPart: "after_lunch" },
-    { projectId: "p1", dayPart: "pre_lunch" },
-  ]);
+await run("copyDayAssignments clears the target's site segments first", async () => {
+  const db = new FakeDb();
+  db.add("alice", MON, "w1", 0, 480, "site", "a");
+  db.add("bob", TUE, "w1", 0, 480, "site", "c");
+  await copyDayAssignments(db, MON, TUE, "w1", DAY);
+  assert.deepEqual(db.day("alice", TUE), ["0-480 site:a"]);
+  assert.deepEqual(db.day("bob", TUE), []);
 });
 
-await run("copyDayAssignments does not flag a split pair sharing the same site as stranded", async () => {
-  const db = new FakeBoardDb();
-  const sourceDay = "2026-04-13T00:00:00.000Z";
-  const targetDay = "2026-04-14T00:00:00.000Z";
-  await updateAssignment(db, "e1", "p1", sourceDay, WEEK, "pre_lunch");
-  await updateAssignment(db, "e1", "p1", sourceDay, WEEK, "after_lunch");
-
-  const result = await copyDayAssignments(db, sourceDay, targetDay, WEEK, ["p1"]);
-
-  assert.equal(result.skipped, 0);
-  assert.equal(db.assignments.filter((a) => valueEquals(a.date, new Date(targetDay))).length, 2);
+await run("copySiteDayAssignments copies one site and leaves other sites on the target alone", async () => {
+  const db = new FakeDb();
+  db.add("alice", MON, "w1", 0, 240, "site", "a");
+  db.add("alice", MON, "w1", 240, 480, "site", "b");
+  db.add("bob", TUE, "w1", 0, 480, "site", "b");
+  const result = await copySiteDayAssignments(db, "a", MON, TUE, "w1", DAY);
+  assert.deepEqual(result, { success: true, skipped: 0 });
+  assert.deepEqual(db.day("alice", TUE), ["0-240 site:a"]);
+  assert.deepEqual(db.day("bob", TUE), ["0-480 site:b"]);
 });
 
-await run("copySiteDayAssignments skips a split employee whose other half sits on a different site", async () => {
-  const db = new FakeBoardDb();
-  const sourceDay = "2026-04-13T00:00:00.000Z";
-  const targetDay = "2026-04-14T00:00:00.000Z";
-  await updateAssignment(db, "e1", "p1", sourceDay, WEEK, "pre_lunch");
-  await updateAssignment(db, "e1", "p2", sourceDay, WEEK, "after_lunch");
-
-  const result = await copySiteDayAssignments(db, "p1", sourceDay, targetDay, WEEK);
-
-  assert.equal(result.skipped, 1);
-  assert.equal(db.assignments.filter((a) => valueEquals(a.date, new Date(targetDay))).length, 0);
+await run("copyDayAssignments skips a person whose day would exceed four parts", async () => {
+  const db = new FakeDb();
+  db.add("alice", MON, "w1", 0, 30, "site", "a");
+  db.add("alice", MON, "w1", 150, 180, "site", "a");
+  db.add("alice", TUE, "w1", 60, 120, "sick");
+  db.add("alice", TUE, "w1", 240, 300, "school");
+  const result = await copyDayAssignments(db, MON, TUE, "w1", DAY);
+  assert.equal(result.skipped, 2);
+  assert.deepEqual(db.day("alice", TUE), ["60-120 sick", "240-300 school"]);
 });
 
-await run("copySiteDayAssignments fills only the given site's target-day cell", async () => {
-  const db = new FakeBoardDb();
-  const sourceDay = "2026-04-13T00:00:00.000Z";
-  const targetDay = "2026-04-14T00:00:00.000Z";
-  await updateAssignment(db, "e1", "p1", sourceDay, WEEK, "full_day"); // site A, source
-  await updateAssignment(db, "e2", "p2", sourceDay, WEEK, "full_day"); // site B, source — must not be copied
-  await updateAssignment(db, "e3", "p1", targetDay, WEEK, "full_day"); // site A, pre-existing target — overwritten
-
-  await copySiteDayAssignments(db, "p1", sourceDay, targetDay, WEEK);
-
-  const targetRows = db.assignments.filter((a) => valueEquals(a.date, new Date(targetDay)));
-  assert.deepEqual(targetRows.map((a) => ({ employeeId: a.employeeId, projectId: a.projectId })), [
-    { employeeId: "e1", projectId: "p1" },
-  ]);
+await run("copyWeekAssignments shifts site segments by the week offset into the target week", async () => {
+  const db = new FakeDb();
+  db.add("alice", MON, "w1", 0, 240, "site", "a");
+  db.add("alice", MON, "w1", 240, 480, "sick");
+  db.add("bob", NEXT_MON, "w2", 0, 480, "site", "z");
+  db.add("carl", NEXT_MON, "w2", 0, 480, "vacation");
+  const result = await copyWeekAssignments(db, "w1", "w2", MON, NEXT_MON, DAY);
+  assert.deepEqual(result, { success: true, skipped: 0 });
+  assert.deepEqual(db.day("alice", NEXT_MON), ["0-240 site:a"]);
+  assert.equal(db.rows.find((r) => r.employeeId === "alice" && same(r.date, new Date(NEXT_MON)))?.weekId, "w2");
+  assert.deepEqual(db.day("bob", NEXT_MON), [], "the target week's site segments are cleared");
+  assert.deepEqual(db.day("carl", NEXT_MON), ["0-480 vacation"], "absences in the target week stay");
 });
 
-await run(
-  "copyWeekAssignments silently drops a copied row when a stale assignment from another week already holds that [employeeId, date, dayPart]",
-  async () => {
-    // Assignment's real unique constraint is [employeeId, date, dayPart] only — weekId is not
-    // part of the key (see CLAUDE.md). copyWeekAssignments deletes existing target-week rows
-    // scoped by weekId before copying, so a row belonging to a *different* weekId that happens
-    // to land on the same physical date is never cleared. skipDuplicates: true then means the
-    // copy for that employee/day silently does nothing instead of throwing or overwriting.
-    // This test documents that current, fragile behavior so a future fix has a red test to turn green.
-    const db = new FakeBoardDb();
-    const sourceWeekStart = "2026-04-13T00:00:00.000Z";
-    const targetWeekStart = "2026-04-20T00:00:00.000Z";
+await run("clearProjectAssignmentsForWeek removes only that site in that week", async () => {
+  const db = new FakeDb();
+  db.add("alice", MON, "w1", 0, 240, "site", "a");
+  db.add("alice", MON, "w1", 240, 480, "site", "b");
+  db.add("alice", NEXT_MON, "w2", 0, 480, "site", "a");
+  await clearProjectAssignmentsForWeek(db, "a", "w1");
+  assert.deepEqual(db.day("alice", MON), ["240-480 site:b"]);
+  assert.deepEqual(db.day("alice", NEXT_MON), ["0-480 site:a"]);
+});
 
-    await updateAssignment(db, "e1", "p1", sourceWeekStart, "week-source", "full_day");
-    // Stale row: same employee/date/dayPart as the copy target, but a different weekId.
-    db.assignments.push({
-      employeeId: "e1",
-      projectId: "p-stale",
-      date: new Date(targetWeekStart),
-      weekId: "week-other",
-      dayPart: "full_day",
-    });
-
-    await copyWeekAssignments(db, "week-source", "week-target", sourceWeekStart, targetWeekStart);
-
-    const targetDateRows = db.assignments.filter((a) => valueEquals(a.date, new Date(targetWeekStart)));
-    assert.equal(targetDateRows.length, 1);
-    assert.equal(targetDateRows[0]!.projectId, "p-stale");
-    assert.equal(targetDateRows[0]!.weekId, "week-other");
-  },
-);
-
-await run("restoreEmployeeDay replaces the whole day with the given state and touches no other day", async () => {
-  const db = new FakeBoardDb();
-  const day = "2026-04-13T00:00:00.000Z";
-  const otherDay = "2026-04-14T00:00:00.000Z";
-  await updateAssignment(db, "e1", "p1", day, WEEK, "full_day");
-  await updateAssignment(db, "e1", "p9", otherDay, WEEK, "full_day");
-  await setAvailability(db, "e1", day, WEEK, "sick", "after_lunch");
-
-  await restoreEmployeeDay(db, "e1", day, WEEK, {
-    assignments: [{ dayPart: "pre_lunch", projectId: "p2" }],
-    absences: [{ dayPart: "after_lunch", status: "vacation" }],
-  });
-
-  const onDay = (rows: Row[]) => rows.filter((r) => valueEquals(r.date, new Date(day)));
-  assert.deepEqual(onDay(db.assignments).map((a) => [a.dayPart, a.projectId]), [["pre_lunch", "p2"]]);
-  assert.deepEqual(onDay(db.availabilities).map((a) => [a.dayPart, a.status]), [["after_lunch", "vacation"]]);
-  assert.equal(db.assignments.filter((r) => valueEquals(r.date, new Date(otherDay))).length, 1);
-
-  await restoreEmployeeDay(db, "e1", day, WEEK, { assignments: [], absences: [] });
-  assert.equal(onDay(db.assignments).length, 0);
-  assert.equal(onDay(db.availabilities).length, 0);
+await run("a public holiday clears the date; a company holiday also books everyone on vacation", async () => {
+  const db = new FakeDb();
+  db.add("alice", MON, "w1", 0, 480, "site", "a");
+  await setHoliday(db, MON, "w1", "public_holiday", ["alice", "bob"], DAY);
+  assert.deepEqual(db.day("alice", MON), []);
+  await setHoliday(db, MON, "w1", "company_holiday", ["alice", "bob"], DAY);
+  assert.deepEqual(db.day("alice", MON), ["0-480 vacation"]);
+  assert.deepEqual(db.day("bob", MON), ["0-480 vacation"]);
+  await clearHoliday(db, MON, "company_holiday");
+  assert.deepEqual(db.day("alice", MON), []);
+  assert.equal(db.holidays.size, 0);
 });

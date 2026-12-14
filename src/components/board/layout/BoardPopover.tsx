@@ -4,17 +4,21 @@
 // free or absent slot, a person (whole-week absence), a site (status), a day
 // header (copy, holidays) and the notes view. Actions sit at the top, the
 // site search below them. On phones it renders as a bottom sheet.
+//
+// A chip, free slot or absence stands for one part of a person's day (a time
+// span). Its menu acts on exactly that span; "Split day…" opens the day
+// editor for everything else (DayEditor.tsx).
 
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useLocale, useTranslations } from "next-intl";
 import { DAYS, type DayName } from "~/lib/constants";
-import { ALLOWED_TRANSITIONS, getSuperStatus, type DayPart } from "~/types";
+import { ALLOWED_TRANSITIONS, getSuperStatus } from "~/types";
+import { MAX_PARTS, overlaps, partCount, spanLength, type Span } from "~/lib/daySegments";
 import { listComments, addComment, deleteComment, type EmployeeDayCommentDto } from "~/server/actions/comments";
-import { fullDayDroppableId, preLunchDroppableId, afterLunchDroppableId } from "../boardIds";
-import { normalize, useBoard, isApprentice, type BoardApi, type PopState } from "./boardApi";
-import { Avatar, NoteIcon, SearchIcon } from "./parts";
-import { freeEntries } from "./AvailablePanel";
-import { SlotButton } from "./PeopleGrid";
+import { normalize, useBoard, isApprentice, type BoardApi, type PopState, type SpanRef } from "./boardApi";
+import { Avatar, MiniTimeline, NoteIcon, SearchIcon, siteStyle } from "./parts";
+import { freeEntries, freeLabel } from "./AvailablePanel";
+import { DayStrip } from "./PeopleGrid";
 
 export function BoardPopover() {
   const b = useBoard();
@@ -78,12 +82,48 @@ function PopContent({ pop }: { pop: PopState }) {
   }
 }
 
-function NotesButton({ employeeId, day, part, back }: { employeeId: string; day: DayName; part: DayPart; back: PopState }) {
+const isWhole = (b: BoardApi, span: Span) => span.startMin === 0 && span.endMin >= b.dayLen;
+
+/** Who, which day, which span — on top of every menu about one part of a day. */
+function PartHead({ refSpan, kind, gap = false }: { refSpan: SpanRef; kind: string; gap?: boolean }) {
+  const b = useBoard();
+  const employee = b.employeeById.get(refSpan.employeeId);
+  const whole = isWhole(b, refSpan);
+  return (
+    <div className="gb-pop-head part">
+      <b>{employee?.name}</b>
+      <span>
+        {b.dayLong(refSpan.day)} · {kind}
+        {!whole && <> · {b.spanLabel(refSpan)}{b.workdayStart !== null ? ` (${b.duration(spanLength(refSpan))})` : ""}</>}
+      </span>
+      {!whole && <MiniTimeline segments={b.dayOf(refSpan.employeeId, refSpan.day)} dayLen={b.dayLen} focus={gap ? undefined : refSpan} gap={gap ? refSpan : undefined} />}
+    </div>
+  );
+}
+
+/** Opens the day editor on this part. Shows how many of the four parts the day uses. */
+function SplitButton({ refSpan }: { refSpan: SpanRef }) {
   const t = useTranslations("Board");
   const b = useBoard();
-  const n = b.noteCount(employeeId, day, part);
+  const used = partCount(b.dayOf(refSpan.employeeId, refSpan.day), b.dayLen);
   return (
-    <button type="button" className="gb-btn" onClick={() => b.openPop({ kind: "notes", employeeId, day, part, back }, b.popAnchor)}>
+    <button
+      type="button"
+      className="gb-btn split"
+      title={t("partsUsed", { used, max: MAX_PARTS })}
+      onClick={() => b.openEditor({ employeeId: refSpan.employeeId, day: refSpan.day, focusStart: refSpan.startMin })}
+    >
+      {used > 2 ? t("editDay") : t("splitDay")}
+    </button>
+  );
+}
+
+function NotesButton({ employeeId, day, span, back }: { employeeId: string; day: DayName; span: Span | null; back: PopState }) {
+  const t = useTranslations("Board");
+  const b = useBoard();
+  const n = b.noteCount(employeeId, day, span);
+  return (
+    <button type="button" className="gb-btn" onClick={() => b.openPop({ kind: "notes", employeeId, day, span, back }, b.popAnchor)}>
       <NoteIcon size={11} />{t("notes")}{n ? ` · ${n}` : ""}
     </button>
   );
@@ -104,10 +144,7 @@ function AbsenceButtons({ employeeId, onPick }: { employeeId: string; onPick: (s
   );
 }
 
-const cellCount = (b: BoardApi, projectId: string, day: DayName) =>
-  (b.state[fullDayDroppableId(projectId, day)]?.length ?? 0) +
-  (b.state[preLunchDroppableId(projectId, day)]?.length ?? 0) +
-  (b.state[afterLunchDroppableId(projectId, day)]?.length ?? 0);
+const cellCount = (b: BoardApi, projectId: string, day: DayName) => b.cellPeople(projectId, day).length;
 
 function SitePicker({ day, exclude, label, placeholder, onPick }: {
   day: DayName; exclude: string | null; label: string; placeholder: string; onPick: (projectId: string) => void;
@@ -161,7 +198,7 @@ function SitePicker({ day, exclude, label, placeholder, onPick }: {
             className={`gb-opt ${i === safeActive ? "active" : ""} ${o.n ? "current" : ""}`}
             onClick={() => onPick(o.p.id)}
           >
-            <span className={`gb-sdot ${b.statusOf(o.p.id)}`} />
+            <span className="gb-sw" style={siteStyle(o.p.id)} aria-hidden="true" />
             <span className="on"><Highlight text={o.p.name} query={query} /></span>
             <span className="om" title={t("plannedThere", { count: o.n })}>{b.pinned.has(o.p.id) ? "★ " : ""}{o.n || ""}</span>
           </button>
@@ -183,58 +220,32 @@ function ChipMenu({ pop }: { pop: Extract<PopState, { kind: "chip" }> }) {
   const t = useTranslations("Board");
   const b = useBoard();
   const { ref } = pop;
-  const view = b.viewOf(ref.employeeId, ref.day);
-  const other = ref.part === "pre_lunch" ? view.pm : ref.part === "after_lunch" ? view.am : undefined;
-  // The other half free, or on another site: either way this site can take the whole day.
-  // (Not when the other half is an absence — that stays.)
-  const canMerge = other === null || (other?.kind === "site" && other.projectId !== ref.projectId);
-  const otherSite = other?.kind === "site" ? (b.projectById.get(other.projectId)?.name ?? "") : null;
+  const whole = isWhole(b, ref);
   const holiday = b.holidayOf(ref.day) === "public_holiday";
+  const siteName = ref.projectId ? (b.projectById.get(ref.projectId)?.name ?? "") : "";
+  const span = isWhole(b, ref) ? null : ref;
 
   return (
     <>
+      <PartHead refSpan={ref} kind={siteName} />
       <div className="gb-pop-actions top">
-        <NotesButton employeeId={ref.employeeId} day={ref.day} part={ref.part} back={pop} />
-        {canMerge && (
-          <button
-            type="button"
-            className="gb-btn"
-            title={otherSite ? t("mergeHereTitle", { site: otherSite }) : undefined}
-            onClick={() => b.ops.extendToFullDay(ref)}
-          >
+        <NotesButton employeeId={ref.employeeId} day={ref.day} span={span} back={pop} />
+        {!whole && (
+          <button type="button" className="gb-btn" title={t("fullDayTitle")} onClick={() => b.ops.setSpan(ref, "full")}>
             {t("fullDay")}
           </button>
         )}
         <button type="button" className="gb-btn" onClick={() => b.ops.unassign(ref)}>{t("unassign")}</button>
-        <AbsenceButtons employeeId={ref.employeeId} onPick={(s) => b.ops.markAbsent(ref.employeeId, ref.day, ref.part, s)} />
+        <AbsenceButtons employeeId={ref.employeeId} onPick={(s) => b.ops.markAbsent(ref, s)} />
+        {!holiday && <SplitButton refSpan={ref} />}
       </div>
-      {ref.part === "full_day" && !holiday && (
-        // Which part of the day the site pick below moves; the rest stays here.
-        <div className="gb-movepart">
-          <span>{t("movePart")}</span>
-          <div className="gb-seg mini" role="group" aria-label={t("movePart")}>
-            {(["move", "am", "pm"] as const).map((m) => (
-              <button
-                key={m}
-                type="button"
-                aria-pressed={pop.mode === m}
-                title={m === "move" ? undefined : t(m === "am" ? "amElsewhereTitle" : "pmElsewhereTitle")}
-                onClick={() => b.openPop({ ...pop, mode: m }, b.popAnchor)}
-              >
-                {m === "move" ? t("fullDay") : t(m)}
-              </button>
-            ))}
-          </div>
-        </div>
-      )}
       {!holiday && (
         <SitePicker
-          key={pop.mode}
           day={ref.day}
           exclude={ref.projectId}
-          label={pop.mode === "am" ? t("amAt") : pop.mode === "pm" ? t("pmAt") : t("moveTo")}
-          placeholder={pop.mode === "am" ? t("amAtPlaceholder") : pop.mode === "pm" ? t("pmAtPlaceholder") : t("moveToPlaceholder")}
-          onPick={(id) => (pop.mode === "move" ? b.ops.moveTo(ref, id) : b.ops.halfElsewhere(ref, id, pop.mode === "am" ? "pre_lunch" : "after_lunch"))}
+          label={t("moveTo")}
+          placeholder={t("moveToPlaceholder")}
+          onPick={(id) => b.ops.moveTo(ref, id)}
         />
       )}
     </>
@@ -244,14 +255,23 @@ function ChipMenu({ pop }: { pop: Extract<PopState, { kind: "chip" }> }) {
 function FreeMenu({ pop }: { pop: Extract<PopState, { kind: "free" }> }) {
   const t = useTranslations("Board");
   const b = useBoard();
-  const ref = { employeeId: pop.employeeId, day: pop.day, part: pop.part, projectId: null };
+  const { ref } = pop;
+  const whole = isWhole(b, ref);
   return (
     <>
+      <PartHead refSpan={ref} kind={t("free")} gap />
       <div className="gb-pop-actions top">
-        <NotesButton employeeId={pop.employeeId} day={pop.day} part={pop.part} back={pop} />
-        <AbsenceButtons employeeId={pop.employeeId} onPick={(s) => b.ops.markAbsent(pop.employeeId, pop.day, pop.part, s)} />
+        <NotesButton employeeId={ref.employeeId} day={ref.day} span={whole ? null : ref} back={pop} />
+        <AbsenceButtons employeeId={ref.employeeId} onPick={(s) => b.ops.markAbsent(ref, s)} />
+        <SplitButton refSpan={ref} />
       </div>
-      <SitePicker day={pop.day} exclude={null} label={t("planAt")} placeholder={t("planAtPlaceholder")} onPick={(id) => b.ops.moveTo(ref, id)} />
+      <SitePicker
+        day={ref.day}
+        exclude={null}
+        label={whole ? t("planAt") : t("planGapAt", { span: b.spanLabel(ref) })}
+        placeholder={t("planAtPlaceholder")}
+        onPick={(id) => b.ops.moveTo({ ...ref, projectId: null }, id)}
+      />
     </>
   );
 }
@@ -259,13 +279,18 @@ function FreeMenu({ pop }: { pop: Extract<PopState, { kind: "free" }> }) {
 function AbsentMenu({ pop }: { pop: Extract<PopState, { kind: "absent" }> }) {
   const t = useTranslations("Board");
   const b = useBoard();
+  const { ref } = pop;
   return (
-    <div className="gb-pop-actions">
-      <NotesButton employeeId={pop.employeeId} day={pop.day} part={pop.part} back={pop} />
-      <button type="button" className="gb-btn primary" onClick={() => b.ops.clearAbsent(pop.employeeId, pop.day, pop.part)}>
-        {t("removeAbsence")}
-      </button>
-    </div>
+    <>
+      <PartHead refSpan={ref} kind={t(`absence_${pop.status}`)} />
+      <div className="gb-pop-actions">
+        <NotesButton employeeId={ref.employeeId} day={ref.day} span={isWhole(b, ref) ? null : ref} back={pop} />
+        <button type="button" className="gb-btn primary" onClick={() => b.ops.clearAbsent(ref)}>
+          {t("removeAbsence")}
+        </button>
+        <SplitButton refSpan={ref} />
+      </div>
+    </>
   );
 }
 
@@ -273,10 +298,7 @@ function PersonMenu({ employeeId }: { employeeId: string }) {
   const t = useTranslations("Board");
   const b = useBoard();
   const employee = b.employeeById.get(employeeId);
-  const hasAbsence = DAYS.some((d) => {
-    const v = b.viewOf(employeeId, d);
-    return [v.full, v.am, v.pm].some((x) => x?.kind === "absent");
-  });
+  const hasAbsence = DAYS.some((d) => b.dayOf(employeeId, d).some((s) => s.kind !== "site"));
   return (
     <div className="gb-pop-actions">
       <button type="button" className="gb-btn sick" onClick={() => b.ops.weekAbsent(employeeId, "sick")}>{t("sickAllWeek")}</button>
@@ -364,10 +386,15 @@ function AddPersonMenu({ projectId, day }: { projectId: string; day: DayName }) 
       </label>
       <div className="gb-pop-list" role="listbox">
         {free.map((e) => (
-          <button key={`${e.employee.id}-${e.part}`} type="button" className="gb-opt" onClick={() => b.ops.placeOnDay([e.employee.id], day, projectId)}>
+          <button
+            key={`${e.employee.id}-${e.span.startMin}`}
+            type="button"
+            className="gb-opt"
+            onClick={() => b.ops.moveTo({ employeeId: e.employee.id, day, ...e.span, projectId: null }, projectId)}
+          >
             <Avatar employee={e.employee} />
             <span className="on">{e.employee.name}</span>
-            {e.part !== "full_day" && <span className="om">{e.part === "pre_lunch" ? t("freeAm") : t("freePm")}</span>}
+            {!e.whole && <span className="om">{freeLabel(b, e.span, t)}</span>}
           </button>
         ))}
         {free.length === 0 && <div className="gb-pop-empty">{q ? t("noMatch") : t("nobodyFree")}</div>}
@@ -381,7 +408,6 @@ function PersonDayMenu({ employeeId, day }: { employeeId: string; day: DayName }
   const b = useBoard();
   const employee = b.employeeById.get(employeeId);
   if (!employee) return null;
-  const v = b.viewOf(employeeId, day);
   return (
     <>
       <div className="gb-pop-head">
@@ -389,12 +415,12 @@ function PersonDayMenu({ employeeId, day }: { employeeId: string; day: DayName }
         <span>{b.dayLong(day)}</span>
       </div>
       <div className="gb-pop-actions" style={{ flexDirection: "column", alignItems: "stretch" }}>
-        {v.full || (!v.am && !v.pm)
-          ? <SlotButton employee={employee} day={day} part="full_day" value={v.full} />
-          : <>
-              <div className="gb-half"><span className="hl am">{t("am")}</span><SlotButton employee={employee} day={day} part="pre_lunch" value={v.am} /></div>
-              <div className="gb-half"><span className="hl pm">{t("pm")}</span><SlotButton employee={employee} day={day} part="after_lunch" value={v.pm} /></div>
-            </>}
+        <DayStrip employee={employee} day={day} />
+        {b.holidayOf(day) !== "public_holiday" && (
+          <button type="button" className="gb-btn split" onClick={() => b.openEditor({ employeeId, day, focusStart: null })}>
+            {t("splitDay")}
+          </button>
+        )}
       </div>
       <div className="gb-pop-sec">{t("wholeWeek")}</div>
       <PersonMenu employeeId={employeeId} />
@@ -402,7 +428,7 @@ function PersonDayMenu({ employeeId, day }: { employeeId: string; day: DayName }
   );
 }
 
-type Scope = "day" | "pre_lunch" | "after_lunch";
+type Scope = "day" | "span";
 
 function NotesView({ pop }: { pop: Extract<PopState, { kind: "notes" }> }) {
   const t = useTranslations("Board");
@@ -413,7 +439,8 @@ function NotesView({ pop }: { pop: Extract<PopState, { kind: "notes" }> }) {
   const [draft, setDraft] = useState("");
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState(false);
-  const scopes: Scope[] = pop.part === "full_day" ? ["day", "pre_lunch", "after_lunch"] : [pop.part, "day"];
+  // A part of the day can take notes about itself or about the whole day.
+  const scopes: Scope[] = pop.span ? ["span", "day"] : ["day"];
   const [scope, setScope] = useState<Scope>(scopes[0]!);
   const dateIso = b.dateIsoOf(pop.day);
 
@@ -427,21 +454,21 @@ function NotesView({ pop }: { pop: Extract<PopState, { kind: "notes" }> }) {
     return () => { cancelled = true; };
   }, [pop.employeeId, dateIso]);
 
-  // A full-day chip shows every note of the day; a half shows whole-day notes plus its own half.
-  const shown = (list ?? []).filter((n) => pop.part === "full_day" || n.dayPart === null || n.dayPart === pop.part);
-  const scopeLabel = (s: Scope) => (s === "day" ? t("scopeDay") : s === "pre_lunch" ? t("am") : t("pm"));
+  // The whole day shows every note; a part shows whole-day notes plus those overlapping it.
+  const shown = (list ?? []).filter((n) => pop.span === null || n.span === null || overlaps(n.span, pop.span));
+  const scopeLabel = (s: Scope) => (s === "day" ? t("scopeDay") : b.spanLabel(pop.span!));
   const fmt = new Intl.DateTimeFormat(locale, { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
 
   const submit = () => {
     const text = draft.trim();
     if (!text || saving) return;
-    const half = scope === "day" ? null : scope;
+    const span = scope === "span" && pop.span ? { startMin: pop.span.startMin, endMin: pop.span.endMin } : null;
     setSaving(true);
     setError(false);
-    addComment(pop.employeeId, dateIso, text, half)
+    addComment(pop.employeeId, dateIso, text, span)
       .then((created) => {
         setList((prev) => [...(prev ?? []), created]);
-        b.bumpNoteCount(pop.employeeId, pop.day, half ?? "full_day", 1);
+        b.bumpNoteCount(pop.employeeId, pop.day, span, 1);
         setDraft("");
       })
       .catch(() => setError(true))
@@ -450,7 +477,7 @@ function NotesView({ pop }: { pop: Extract<PopState, { kind: "notes" }> }) {
 
   const remove = (note: EmployeeDayCommentDto) => {
     setList((prev) => (prev ?? []).filter((n) => n.id !== note.id));
-    b.bumpNoteCount(pop.employeeId, pop.day, note.dayPart ?? "full_day", -1);
+    b.bumpNoteCount(pop.employeeId, pop.day, note.span, -1);
     deleteComment(note.id).catch(() => setError(true));
   };
 
@@ -458,7 +485,7 @@ function NotesView({ pop }: { pop: Extract<PopState, { kind: "notes" }> }) {
     <>
       <div className="gb-pop-head">
         <b>{employee?.name}</b>
-        <span>{b.dayLong(pop.day)}{pop.part !== "full_day" ? ` · ${pop.part === "pre_lunch" ? t("am") : t("pm")}` : ""}</span>
+        <span>{b.dayLong(pop.day)}{pop.span ? ` · ${b.spanLabel(pop.span)}` : ""}</span>
       </div>
       <div className="gb-notes">
         {list === null && !error && <div className="gb-pop-empty">{t("loadingNotes")}</div>}
@@ -466,8 +493,8 @@ function NotesView({ pop }: { pop: Extract<PopState, { kind: "notes" }> }) {
         {shown.map((n) => (
           <div key={n.id} className="gb-note">
             <div className="meta">
-              <span className={`gb-scope ${n.dayPart === "pre_lunch" ? "am" : n.dayPart === "after_lunch" ? "pm" : ""}`}>
-                {n.dayPart === null ? t("scopeDay") : n.dayPart === "pre_lunch" ? t("am") : t("pm")}
+              <span className={`gb-scope ${n.span ? "part" : ""}`}>
+                {n.span === null ? t("scopeDay") : b.spanLabel(n.span)}
               </span>
               <b>{n.authorName}</b>
               <span>{fmt.format(new Date(n.createdAtIso))}</span>
@@ -490,11 +517,13 @@ function NotesView({ pop }: { pop: Extract<PopState, { kind: "notes" }> }) {
         />
         {error && <div className="gb-error">{t("commentError")}</div>}
         <div className="gb-note-row">
-          <div className="gb-seg mini" role="group" aria-label={t("noteScope")}>
-            {scopes.map((s) => (
-              <button key={s} type="button" aria-pressed={scope === s} onClick={() => setScope(s)}>{scopeLabel(s)}</button>
-            ))}
-          </div>
+          {scopes.length > 1 ? (
+            <div className="gb-seg mini" role="group" aria-label={t("noteScope")}>
+              {scopes.map((s) => (
+                <button key={s} type="button" aria-pressed={scope === s} onClick={() => setScope(s)}>{scopeLabel(s)}</button>
+              ))}
+            </div>
+          ) : <span />}
           <span style={{ display: "flex", gap: "0.375rem" }}>
             {pop.back && <button type="button" className="gb-btn" onClick={() => b.openPop(pop.back!, b.popAnchor)}>{t("back")}</button>}
             <button type="submit" className="gb-btn primary" disabled={!draft.trim() || saving}>{t("addComment")}</button>
@@ -504,4 +533,3 @@ function NotesView({ pop }: { pop: Extract<PopState, { kind: "notes" }> }) {
     </>
   );
 }
-

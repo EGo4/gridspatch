@@ -71,16 +71,18 @@ await run(
 
     const boardData = await getBoardPageData(
       {
-        assignment: {
+        daySegment: {
           findMany: async ({ where }) => {
             assignmentWhere = where;
             return [
               {
                 date: new Date("2026-04-13T00:00:00.000Z"),
-                dayPart: "full_day",
                 employeeId: "employee-1",
-                id: "assignment-1",
+                endMin: 480,
+                id: "segment-1",
+                kind: "site",
                 projectId: "project-1",
+                startMin: 0,
                 weekId: "week-1",
               },
             ];
@@ -110,9 +112,6 @@ await run(
             },
           ],
         },
-        availability: {
-          findMany: async () => [],
-        },
         employeeDayComment: {
           groupBy: async () => [],
         },
@@ -138,5 +137,6 @@ await run(
     assert.deepEqual(assignmentWhere, { weekId: "week-1" });
     assert.equal(boardData.selectedWeek.param, "2026-04-13");
     assert.equal(boardData.weeks[0]?.label, "13 - 17 Apr 26");
+    assert.equal(boardData.dbSegments.length, 1);
   },
 );

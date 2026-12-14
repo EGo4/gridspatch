@@ -3,11 +3,41 @@
 // Small presentational pieces shared by the board's views: avatar, note
 // badge, absence label, and the line icons the board uses.
 
-import type { ReactNode } from "react";
+import type { CSSProperties, ReactNode } from "react";
 import { useTranslations } from "next-intl";
 import type { Employee } from "~/types";
+import type { Segment, SegmentWhat, Span } from "~/lib/daySegments";
 import type { AvailabilityStatus } from "../boardModel";
 import { initialsOf, isApprentice } from "./boardApi";
+import { siteColor } from "../siteColor";
+
+/** Inline style carrying a site's colour as `--rc`, for the CSS in board.css to mix. */
+export function siteStyle(projectId: string): CSSProperties {
+  return { "--rc": siteColor(projectId) } as CSSProperties;
+}
+
+/** The colour a part of a day is drawn in: its site's colour, or the absence colour. */
+export function whatStyle(what: SegmentWhat | null): CSSProperties {
+  if (what === null) return {};
+  return { "--rc": what.kind === "site" ? siteColor(what.projectId) : `var(--color-${what.kind}-txt)` } as CSSProperties;
+}
+
+/**
+ * A thin bar along the bottom of a chip or free card: the person's whole day,
+ * with the part this element stands for highlighted (`focus`), or a free gap
+ * marked (`gap`).
+ */
+export function MiniTimeline({ segments, dayLen, focus, gap }: { segments: Segment[]; dayLen: number; focus?: Span; gap?: Span }) {
+  const pos = (s: Span) => ({ left: `${(s.startMin / dayLen) * 100}%`, width: `${((s.endMin - s.startMin) / dayLen) * 100}%` });
+  return (
+    <i className="gb-mt" aria-hidden="true">
+      {segments.map((s) => (
+        <b key={s.startMin} className={focus?.startMin === s.startMin ? "on" : "dim"} style={pos(s)} />
+      ))}
+      {gap && <b className="gp" style={pos(gap)} />}
+    </i>
+  );
+}
 
 export function Avatar({ employee }: { employee: Employee }) {
   return (

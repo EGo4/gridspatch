@@ -1,37 +1,28 @@
 // src/components/board/hooks/useHolidays.ts
 //
 // Public/company holiday state and persistence for the board. A holiday
-// clears the whole day (every project cell and the pool); a company holiday
-// additionally marks every employee vacation for that day.
+// clears the whole day for everyone; a company holiday additionally puts
+// everyone on vacation for the whole day.
 
 import { useState } from "react";
 import { useRouter } from "next/navigation";
-import { poolFullDayId, poolHalfDayId } from "../boardIds";
-import { availabilityKey, parseAvailabilityKey } from "../availabilityKey";
-import type { AvailabilityStatus, EmployeeEntry } from "../types";
 import type { DayName } from "~/lib/constants";
 import type { Employee, Holiday, HolidayType } from "~/types";
 import { setHoliday as persistHoliday, clearHoliday as unpersistHoliday } from "~/server/actions/board";
+import { planKey, type Plan } from "../boardModel";
 
 type UseHolidaysArgs = {
   dbHolidays: Holiday[];
   dbEmployees: Employee[];
   weekDates: Record<DayName, string>;
   weekId: string;
+  dayLen: number;
   enqueue: (label: string, run: () => Promise<unknown>) => void;
-  setAssignmentsState: React.Dispatch<React.SetStateAction<Record<string, EmployeeEntry[]>>>;
-  setAvailability: React.Dispatch<React.SetStateAction<Record<string, AvailabilityStatus>>>;
+  planRef: React.MutableRefObject<Plan>;
+  setPlan: (plan: Plan) => void;
 };
 
-export function useHolidays({
-  dbHolidays,
-  dbEmployees,
-  weekDates,
-  weekId,
-  enqueue,
-  setAssignmentsState,
-  setAvailability,
-}: UseHolidaysArgs) {
+export function useHolidays({ dbHolidays, dbEmployees, weekDates, weekId, dayLen, enqueue, planRef, setPlan }: UseHolidaysArgs) {
   const router = useRouter();
 
   const [holidays, setHolidays] = useState<Record<string, HolidayType>>(() => {
@@ -39,7 +30,6 @@ export function useHolidays({
     for (const h of dbHolidays) map[h.dateIso] = h.type;
     return map;
   });
-  const [holidayPopoverDay, setHolidayPopoverDay] = useState<string | null>(null);
 
   const getHolidayType = (day: string): HolidayType | null => {
     const dateIso = weekDates[day as DayName];
@@ -47,53 +37,23 @@ export function useHolidays({
   };
   const isPublicHoliday = (day: string) => getHolidayType(day) === "public_holiday";
 
+  const clearDay = (day: string): Plan => {
+    const next = { ...planRef.current };
+    for (const key of Object.keys(next)) if (key.endsWith(`|${day}`)) delete next[key];
+    return next;
+  };
+
   const applyHoliday = (day: string, type: HolidayType) => {
     const dateIso = weekDates[day as DayName];
     if (!dateIso) return;
-
     setHolidays((prev) => ({ ...prev, [dateIso]: type }));
-
+    const next = clearDay(day);
     if (type === "company_holiday") {
-      // Clear all project assignments for this day + move everyone to vacation
-      setAssignmentsState((prev) => {
-        const next = { ...prev };
-        for (const key of Object.keys(next)) {
-          if (key.includes(`-${day}`) && !key.startsWith("pool-")) next[key] = [];
-        }
-        next[poolFullDayId(day)] = [];
-        next[poolHalfDayId(day)] = [];
-        return next;
-      });
-      setAvailability((prev) => {
-        const next = { ...prev };
-        for (const key of Object.keys(next)) {
-          const parsed = parseAvailabilityKey(key);
-          if (parsed?.day === day) delete next[key];
-        }
-        for (const emp of dbEmployees) next[availabilityKey(emp.id, day, "full_day")] = "vacation";
-        return next;
-      });
-      const employeeIds = dbEmployees.map((e) => e.id);
-      enqueue("setHoliday", () => persistHoliday(dateIso, weekId, type, employeeIds).then(() => router.refresh()));
-    } else {
-      // public_holiday: clear assignments + availability for this day
-      setAssignmentsState((prev) => {
-        const next = { ...prev };
-        for (const key of Object.keys(next)) {
-          if (key.includes(`-${day}`)) next[key] = [];
-        }
-        return next;
-      });
-      setAvailability((prev) => {
-        const next = { ...prev };
-        for (const key of Object.keys(next)) {
-          const parsed = parseAvailabilityKey(key);
-          if (parsed?.day === day) delete next[key];
-        }
-        return next;
-      });
-      enqueue("setHoliday", () => persistHoliday(dateIso, weekId, type, []).then(() => router.refresh()));
+      for (const emp of dbEmployees) next[planKey(emp.id, day)] = [{ startMin: 0, endMin: dayLen, kind: "vacation", projectId: null }];
     }
+    setPlan(next);
+    const employeeIds = type === "company_holiday" ? dbEmployees.map((e) => e.id) : [];
+    enqueue("setHoliday", () => persistHoliday(dateIso, weekId, type, employeeIds).then(() => router.refresh()));
   };
 
   const removeHoliday = (day: string) => {
@@ -101,30 +61,10 @@ export function useHolidays({
     if (!dateIso) return;
     const previousType = holidays[dateIso];
     if (!previousType) return;
-
     setHolidays((prev) => { const next = { ...prev }; delete next[dateIso]; return next; });
-
-    if (previousType === "company_holiday") {
-      setAvailability((prev) => {
-        const next = { ...prev };
-        for (const key of Object.keys(next)) {
-          const parsed = parseAvailabilityKey(key);
-          if (parsed?.day === day) delete next[key];
-        }
-        return next;
-      });
-    }
-
+    if (previousType === "company_holiday") setPlan(clearDay(day));
     enqueue("clearHoliday", () => unpersistHoliday(dateIso, previousType).then(() => router.refresh()));
   };
 
-  return {
-    holidays,
-    holidayPopoverDay,
-    setHolidayPopoverDay,
-    getHolidayType,
-    isPublicHoliday,
-    applyHoliday,
-    removeHoliday,
-  };
+  return { holidays, getHolidayType, isPublicHoliday, applyHoliday, removeHoliday };
 }

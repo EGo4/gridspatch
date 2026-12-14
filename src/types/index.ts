@@ -1,7 +1,5 @@
 // src/types/index.ts
 
-export type DayPart = "full_day" | "pre_lunch" | "after_lunch";
-
 export type Employee = {
   id: string;
   name: string;
@@ -44,19 +42,23 @@ export type Project = {
   constructionManagerName: string | null;
 };
 
-export type Assignment = {
+/** One stored DaySegment row as the board receives it (see src/lib/daySegments.ts). */
+export type DaySegmentRecord = {
   employeeId: string;
-  projectId: string | null;
   date: Date;
-  weekId: string;
-  dayPart: DayPart;
+  startMin: number;
+  endMin: number;
+  kind: string;
+  projectId: string | null;
 };
 
-export type Availability = {
+/** How many notes one person has on one date for one span (null = whole-day notes). */
+export type NoteCount = {
   employeeId: string;
-  date: Date;
-  dayPart: DayPart;
-  status: string;
+  dateIso: string;
+  startMin: number | null;
+  endMin: number | null;
+  count: number;
 };
 
 export type HolidayType = "public_holiday" | "company_holiday";

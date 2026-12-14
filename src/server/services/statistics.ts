@@ -1,11 +1,8 @@
 import { formatWeekLabel, toDateParam } from "../../lib/week";
-import type { DayPart, ProjectStatus } from "../../types/index";
+import type { ProjectStatus } from "../../types/index";
 
-const DAY_WEIGHT: Record<DayPart, number> = {
-  full_day: 1,
-  pre_lunch: 0.5,
-  after_lunch: 0.5,
-};
+// Everything here is counted in person-days: a segment's minutes divided by
+// the length of a full day (hoursPerDay × 60, passed in as dayMinutes).
 
 export type EmployeeStat = {
   employeeId: string;
@@ -65,13 +62,14 @@ export type StatsPageData = {
 };
 
 type WeekRecord = { id: string; startDate: Date };
-type AssignmentRecord = {
+type SegmentRecord = {
   employeeId: string;
   projectId: string | null;
   weekId: string;
-  dayPart: string;
+  startMin: number;
+  endMin: number;
+  kind: string;
 };
-type AvailabilityRecord = { employeeId: string; weekId: string; dayPart: string; status: string };
 type EmployeeRecord = { id: string; name: string };
 type ProjectRecord = {
   id: string;
@@ -85,11 +83,8 @@ export type StatsDb = {
   week: {
     findMany: (args: { orderBy: { startDate: "asc" | "desc" } }) => Promise<WeekRecord[]>;
   };
-  assignment: {
-    findMany: (args: { where: { weekId: { in: string[] } } }) => Promise<AssignmentRecord[]>;
-  };
-  availability: {
-    findMany: (args: { where: { weekId: { in: string[] } } }) => Promise<AvailabilityRecord[]>;
+  daySegment: {
+    findMany: (args: { where: { weekId: { in: string[] } } }) => Promise<SegmentRecord[]>;
   };
   employee: {
     findMany: (args: { orderBy: { name: "asc" } }) => Promise<EmployeeRecord[]>;
@@ -112,6 +107,7 @@ export const getStatsPageData = async (
   fromParam?: string,
   toParam?: string,
   locale = "en-GB",
+  dayMinutes = 480,
 ): Promise<StatsPageData> => {
   const allWeekRecords = await database.week.findMany({ orderBy: { startDate: "asc" } });
 
@@ -143,9 +139,8 @@ export const getStatsPageData = async (
     return { ...empty, allWeeks, fromParam: resolvedFrom, toParam: resolvedTo };
   }
 
-  const [assignments, availabilities, employees, projects] = await Promise.all([
-    database.assignment.findMany({ where: { weekId: { in: weekIds } } }),
-    database.availability.findMany({ where: { weekId: { in: weekIds } } }),
+  const [segments, employees, projects] = await Promise.all([
+    database.daySegment.findMany({ where: { weekId: { in: weekIds } } }),
     database.employee.findMany({ orderBy: { name: "asc" } }),
     database.project.findMany({
       orderBy: { name: "asc" },
@@ -158,7 +153,6 @@ export const getStatsPageData = async (
 
   // ── Lookup maps ────────────────────────────────────────────────────────────
 
-  const weekById = new Map(rangeWeeks.map((w) => [w.id, w]));
   const projMap  = new Map(projects.map((p) => [p.id, p]));
 
   // project → manager key
@@ -182,9 +176,11 @@ export const getStatsPageData = async (
   // manager sites
   const mgrSites = new Map<string, Set<string>>();
 
-  for (const a of assignments) {
-    if (!a.projectId) continue;
-    const w = DAY_WEIGHT[a.dayPart as DayPart] ?? 0;
+  const daysOf = (s: SegmentRecord) => (s.endMin - s.startMin) / dayMinutes;
+
+  for (const a of segments) {
+    if (a.kind !== "site" || !a.projectId) continue;
+    const w = daysOf(a);
 
     empDays.set(a.employeeId, (empDays.get(a.employeeId) ?? 0) + w);
 
@@ -214,13 +210,13 @@ export const getStatsPageData = async (
   const empVacation = new Map<string, number>();
   const empSchool   = new Map<string, number>();
 
-  for (const av of availabilities) {
-    const weight = DAY_WEIGHT[av.dayPart as DayPart] ?? 1;
-    if (av.status === "sick") {
+  for (const av of segments) {
+    const weight = daysOf(av);
+    if (av.kind === "sick") {
       empSick.set(av.employeeId, (empSick.get(av.employeeId) ?? 0) + weight);
-    } else if (av.status === "vacation") {
+    } else if (av.kind === "vacation") {
       empVacation.set(av.employeeId, (empVacation.get(av.employeeId) ?? 0) + weight);
-    } else if (av.status === "school") {
+    } else if (av.kind === "school") {
       empSchool.set(av.employeeId, (empSchool.get(av.employeeId) ?? 0) + weight);
     }
   }

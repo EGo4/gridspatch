@@ -5,18 +5,18 @@
 // The weekly board. Owns the board state and every mutation; the layout
 // lives in ./layout and reads/calls everything through BoardContext.
 //
-// State is the same two maps as before — assignmentsState (keyed by droppable
-// cell id, see boardIds.ts) and availability (see availabilityKey.ts) —
-// mutated by the existing hooks (useBoardState, useAvailability, useHolidays,
-// useCopy), so the optimistic-queue and rebuild guarantees are unchanged.
-// What's new on top:
+// State is one map, the Plan (boardModel.ts): per person and day up to four
+// time segments (src/lib/daySegments.ts), free time being the gaps. Every
+// edit computes the affected people's new days and hands them to writeDay
+// (hooks/usePlan.ts), which updates the plan optimistically and queues
+// setEmployeeDay — the server replaces that person's whole day.
 //
-// - compound edits ("PM elsewhere", whole-week absence, place a selection on
-//   a day or the whole week) run as one batch under a single past-week
-//   confirmation (batchRef), and
-// - every board edit is undoable: before each edit the two maps are
-//   snapshotted; undo restores them locally and sends restoreEmployeeDay for
-//   exactly the employee-days that differ (boardModel.changedEmployeeDays).
+// - compound edits (whole-week absence, place a selection on a day or the
+//   whole week) run as one batch under a single past-week confirmation
+//   (batchRef), and
+// - every board edit is undoable: before each edit the plan is snapshotted;
+//   undo restores it locally and sends setEmployeeDay with the old day for
+//   exactly the employee-days that differ (boardModel.changedDays).
 //
 // Layouts: ≥ 640px the grid (Sites / People view + Available panel), below
 // that the fixed phone layout (layout/PhoneBoard.tsx).
@@ -29,38 +29,35 @@ import { DragDropContext, type DragStart, type DropResult } from "@hello-pangea/
 import { Sidebar } from "~/components/Sidebar";
 import { DAYS, type DayName } from "~/lib/constants";
 import { getCurrentWeekStart, getWeekDateMap, toDateParam } from "~/lib/week";
-import { commentCountKey } from "~/lib/noteKeys";
-import type { Assignment, Availability, BoardWeek, DayPart, Employee, Holiday, Project, ProjectStatus } from "~/types";
+import {
+  absenceWhat,
+  formatClockShort,
+  formatDuration,
+  formatSpan,
+  freeGaps,
+  overlaps,
+  overwrite,
+  fillGaps,
+  presetSpan,
+  presetOf,
+  siteWhat,
+  spanLength,
+  type Segment,
+  type Span,
+} from "~/lib/daySegments";
+import type { BoardWeek, DaySegmentRecord, Employee, Holiday, NoteCount, Project, ProjectStatus } from "~/types";
 import { getSuperStatus } from "~/types";
-import { clearProjectAssignmentsForWeek, restoreEmployeeDay } from "~/server/actions/board";
+import { clearProjectAssignmentsForWeek, setEmployeeDay } from "~/server/actions/board";
 import { setSiteTransition } from "~/server/actions/sites";
 import { reportClientError } from "~/server/actions/errors";
 
-import {
-  afterLunchDroppableId,
-  fullDayDroppableId,
-  getDayFromDroppableId,
-  getProjectIdFromDroppableId,
-  parseFromDraggableId,
-  poolFullDayId,
-  poolHalfDayId,
-  preLunchDroppableId,
-} from "./boardIds";
-import {
-  changedEmployeeDays,
-  dayStats,
-  deriveSlots,
-  EMPTY_VIEW,
-  indexDayViews,
-  indexEmployeeDays,
-  type AvailabilityState,
-} from "./boardModel";
+import { getAbsenceFromDroppableId, getDayFromDroppableId, getProjectIdFromDroppableId, parseFromDraggableId } from "./boardIds";
+import { changedDays, dayOf, dayStats, indexSiteCells, type Plan } from "./boardModel";
 import { useMutationQueue } from "./mutationQueue";
 import { useHolidays } from "./hooks/useHolidays";
-import { useAvailability } from "./hooks/useAvailability";
 import { useCopy } from "./hooks/useCopy";
-import { useBoardState } from "./hooks/useBoardState";
-import type { AvailabilityStatus, EmployeeEntry } from "./types";
+import { usePlan } from "./hooks/usePlan";
+import type { AvailabilityStatus } from "./types";
 import { CopyWeekModal } from "./modals/CopyWeekModal";
 import { SiteCopyDialog } from "./modals/SiteCopyDialog";
 import { SiteDayCopyPopover } from "./modals/SiteDayCopyPopover";
@@ -70,33 +67,36 @@ import { CompleteConfirmModal } from "./modals/CompleteConfirmModal";
 import { PastWeekModal } from "./modals/PastWeekModal";
 import {
   BoardContext,
+  isApprentice,
   shortName,
   type BoardApi,
   type BoardOps,
   type BoardView,
   type ChipRef,
   type Density,
+  type EditorState,
   type PeopleFilter,
   type PopState,
 } from "./layout/boardApi";
 import { Toolbar } from "./layout/Toolbar";
-import { AvailablePanel, freeEntries } from "./layout/AvailablePanel";
+import { AvailablePanel } from "./layout/AvailablePanel";
 import { SitesGrid } from "./layout/SitesGrid";
 import { PeopleGrid } from "./layout/PeopleGrid";
 import { BoardPopover } from "./layout/BoardPopover";
 import { CommandPalette, type JumpTarget } from "./layout/CommandPalette";
 import { PhoneBoard, type PhoneTab } from "./layout/PhoneBoard";
+import { DayEditor } from "./layout/DayEditor";
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 
 interface BoardClientProps {
   dbProjects: Project[];
   dbEmployees: Employee[];
-  dbAssignments: Assignment[];
-  dbAvailability: Availability[];
+  /** Every stored segment of the selected week. */
+  dbSegments: DaySegmentRecord[];
   dbHolidays: Holiday[];
-  /** Note counts keyed by commentCountKey — full text is fetched on demand. */
-  dbCommentCounts: Record<string, number>;
+  /** Note counts per person, date and span — full text is fetched on demand. */
+  dbNoteCounts: NoteCount[];
   weekStatusMap: Record<string, string>;
   selectedWeek: BoardWeek;
   weeks: BoardWeek[];
@@ -104,6 +104,10 @@ interface BoardClientProps {
   years: number[];
   /** projectId -> years that project had at least one assignment in. */
   projectYears: Record<string, number[]>;
+  /** Length of a full working day in minutes (CompanySettings.hoursPerDay × 60). */
+  dayMinutes: number;
+  /** Clock time the working day starts (minutes after midnight), or null to show durations. */
+  workdayStart: number | null;
 }
 
 // ── Persistence keys (per device) ────────────────────────────────────────────
@@ -151,22 +155,7 @@ function useIsPhone() {
   );
 }
 
-const cellOf = (projectId: string, day: string, part: DayPart) =>
-  part === "pre_lunch" ? preLunchDroppableId(projectId, day)
-  : part === "after_lunch" ? afterLunchDroppableId(projectId, day)
-  : fullDayDroppableId(projectId, day);
-const poolCellOf = (day: string, part: DayPart) => (part === "full_day" ? poolFullDayId(day) : poolHalfDayId(day));
-const otherHalf = (part: DayPart): DayPart => (part === "pre_lunch" ? "after_lunch" : "pre_lunch");
-
-const rowHasAssignments = (state: Record<string, EmployeeEntry[]>, projectId: string) =>
-  DAYS.some(
-    (day) =>
-      (state[fullDayDroppableId(projectId, day)]?.length ?? 0) > 0 ||
-      (state[preLunchDroppableId(projectId, day)]?.length ?? 0) > 0 ||
-      (state[afterLunchDroppableId(projectId, day)]?.length ?? 0) > 0,
-  );
-
-type Snapshot = { state: Record<string, EmployeeEntry[]>; availability: AvailabilityState };
+const byName = (a: { employee: Employee }, b: { employee: Employee }) => a.employee.name.localeCompare(b.employee.name);
 type Toast = { id: number; message: string; undo: boolean };
 
 // ── Component ─────────────────────────────────────────────────────────────────
@@ -174,15 +163,16 @@ type Toast = { id: number; message: string; undo: boolean };
 export function BoardClient({
   dbProjects,
   dbEmployees,
-  dbAssignments,
-  dbAvailability,
+  dbSegments,
   dbHolidays,
-  dbCommentCounts,
+  dbNoteCounts,
   weekStatusMap,
   selectedWeek,
   weeks,
   years,
   projectYears,
+  dayMinutes,
+  workdayStart,
 }: BoardClientProps) {
   const router = useRouter();
   const t = useTranslations("Board");
@@ -190,8 +180,7 @@ export function BoardClient({
   const isPhone = useIsPhone();
 
   const [navOpen, setNavOpen] = useState(false);
-  const [assignmentsState, setAssignmentsState] = useState<Record<string, EmployeeEntry[]>>({});
-  const [commentCounts, setCommentCounts] = useState<Record<string, number>>({});
+  const dayLen = dayMinutes;
 
   const weekDates = getWeekDateMap(selectedWeek.startDateIso);
   const todayInWeek = (): DayName => {
@@ -233,6 +222,8 @@ export function BoardClient({
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [phoneTab, setPhoneTab] = useState<PhoneTab>("sites");
   const [pop, setPop] = useState<PopState | null>(null);
+  const [editor, setEditor] = useState<EditorState | null>(null);
+  const [draggingDay, setDraggingDay] = useState<string | null>(null);
   const [popAnchor, setPopAnchor] = useState<DOMRect | null>(null);
   const [toast, setToast] = useState<Toast | null>(null);
 
@@ -366,39 +357,15 @@ export function BoardClient({
   };
 
   // ── State hooks ───────────────────────────────────────────────────────────
-  const { availability, setAvailability, markAvailability, clearAvailability } = useAvailability({
-    dbEmployees,
-    weekDates,
-    weekId: selectedWeek.id,
-    enqueue,
-    confirmPastEdit,
-    setAssignmentsState,
-  });
-
-  const {
-    isLoaded,
-    draggingDay,
-    assignToSite,
-    sendToPool,
-    splitDay,
-    mergeDay,
-    onDragStart: onBoardDragStart,
-    clearDragging,
-  } = useBoardState({
-    dbProjects,
-    dbEmployees,
-    dbAssignments,
-    dbAvailability,
-    dbCommentCounts,
+  const { plan, planRef, setPlan, writeDay, noteCounts, setNoteCounts, isLoaded } = usePlan({
+    dbSegments,
+    dbNoteCounts,
     selectedWeek,
     weekDates,
+    dayLen,
     enqueue,
-    confirmPastEdit,
     syncPendingRef,
     skippedRebuildRef,
-    setAssignmentsState,
-    setAvailability,
-    setCommentCounts,
   });
 
   const { getHolidayType, isPublicHoliday, applyHoliday, removeHoliday } = useHolidays({
@@ -406,10 +373,13 @@ export function BoardClient({
     dbEmployees,
     weekDates,
     weekId: selectedWeek.id,
+    dayLen,
     enqueue,
-    setAssignmentsState,
-    setAvailability,
+    planRef,
+    setPlan,
   });
+
+  const siteCells = useMemo(() => indexSiteCells(plan), [plan]);
 
   const {
     siteCopyDialog,
@@ -432,15 +402,15 @@ export function BoardClient({
     targetWeekHasAssignments,
     copyPreviousWeek,
   } = useCopy({
-    dbProjects,
     dbEmployees,
-    dbAssignments,
+    dbSegments,
     weeks,
     selectedWeek,
     weekDates,
-    assignmentsState,
-    setAssignmentsState,
-    availability,
+    dayLen,
+    planRef,
+    setPlan,
+    siteCells,
     enqueue,
     confirmPastEdit,
   });
@@ -449,47 +419,63 @@ export function BoardClient({
   const employeeIds = useMemo(() => dbEmployees.map((e) => e.id), [dbEmployees]);
   const employeeById = useMemo(() => new Map(dbEmployees.map((e) => [e.id, e])), [dbEmployees]);
   const projectById = useMemo(() => new Map(dbProjects.map((p) => [p.id, p])), [dbProjects]);
-  const slots = useMemo(() => deriveSlots(assignmentsState, availability, employeeIds), [assignmentsState, availability, employeeIds]);
-  const dayViews = useMemo(() => indexDayViews(assignmentsState, availability), [assignmentsState, availability]);
-  const stats = useMemo(() => Object.fromEntries(DAYS.map((d) => [d, dayStats(slots, d)])) as Record<DayName, ReturnType<typeof dayStats>>, [slots]);
-  const viewOf = (employeeId: string, day: DayName) => dayViews.get(`${employeeId}|${day}`) ?? EMPTY_VIEW;
+  const stats = useMemo(
+    () => Object.fromEntries(DAYS.map((d) => [d, dayStats(plan, employeeIds, d, dayLen)])) as Record<DayName, ReturnType<typeof dayStats>>,
+    [plan, employeeIds, dayLen],
+  );
   const statusOf = (projectId: string): ProjectStatus => ((weekStatusMap[projectId] ?? projectById.get(projectId)?.status ?? "active") as ProjectStatus);
   const nameOf = (employeeId: string) => shortName(employeeById.get(employeeId)?.name ?? "");
   const siteName = (projectId: string) => projectById.get(projectId)?.name ?? "";
+  const rowHasAssignments = (projectId: string) => DAYS.some((day) => (siteCells.get(`${projectId}|${day}`)?.length ?? 0) > 0);
 
   const dayFmt = (opts: Intl.DateTimeFormatOptions) => (day: DayName) =>
     new Intl.DateTimeFormat(locale, { ...opts, timeZone: "UTC" }).format(new Date(weekDates[day]));
   const dayShort = dayFmt({ weekday: "short" });
   const dayLong = dayFmt({ weekday: "long" });
   const dayDate = dayFmt({ day: "numeric", month: "numeric" });
+  const spanLabel = (span: Span) => formatSpan(span, workdayStart, locale);
+  const spanShort = (span: Span) => (workdayStart === null ? formatDuration(spanLength(span), locale) : formatClockShort(span, workdayStart));
+  /** " · 07:00–11:00" for a part of the day, "" for the whole day — for toasts. */
+  const partSuffix = (span: Span) => (presetOf(span, dayLen) === "full" ? "" : spanLabel(span));
 
-  const noteCount = (employeeId: string, day: DayName, part: DayPart) => {
-    const dateIso = weekDates[day];
-    const n = (scope: DayPart) => commentCounts[commentCountKey(employeeId, dateIso, scope)] ?? 0;
-    return part === "full_day" ? n("full_day") + n("pre_lunch") + n("after_lunch") : n("full_day") + n(part);
+  // Notes: a whole-day note counts everywhere; a span note counts for every part it overlaps.
+  const notesByDay = useMemo(() => {
+    const map = new Map<string, NoteCount[]>();
+    for (const n of noteCounts) map.set(`${n.employeeId}|${n.dateIso}`, [...(map.get(`${n.employeeId}|${n.dateIso}`) ?? []), n]);
+    return map;
+  }, [noteCounts]);
+  const noteCount = (employeeId: string, day: DayName, span: Span | null) => {
+    let n = 0;
+    for (const c of notesByDay.get(`${employeeId}|${weekDates[day]}`) ?? []) {
+      if (span === null || c.startMin === null || c.endMin === null || overlaps(span, { startMin: c.startMin, endMin: c.endMin })) n += c.count;
+    }
+    return n;
   };
-  const bumpNoteCount = (employeeId: string, day: DayName, scope: DayPart, delta: number) => {
-    const key = commentCountKey(employeeId, weekDates[day], scope);
-    setCommentCounts((prev) => ({ ...prev, [key]: Math.max(0, (prev[key] ?? 0) + delta) }));
+  const bumpNoteCount = (employeeId: string, day: DayName, span: Span | null, delta: number) => {
+    const dateIso = weekDates[day];
+    setNoteCounts((prev) => [...prev, { employeeId, dateIso, startMin: span?.startMin ?? null, endMin: span?.endMin ?? null, count: delta }]);
   };
 
   // ── Undo history ──────────────────────────────────────────────────────────
-  const latestRef = useRef<Snapshot>({ state: assignmentsState, availability });
-  latestRef.current = { state: assignmentsState, availability };
-  const historyRef = useRef<Snapshot[]>([]);
+  const historyRef = useRef<Plan[]>([]);
   // Snapshots only make sense against the data they were taken from: a new
   // week or fresh server data (holiday, copy, status change) starts over.
-  useEffect(() => { historyRef.current = []; }, [dbAssignments, dbAvailability, selectedWeek.id]);
+  useEffect(() => { historyRef.current = []; }, [dbSegments, selectedWeek.id]);
 
-  /** Run one board edit (possibly several mutations) as a single undoable step. */
+  const refusedRef = useRef(false);
+  /** Run one board edit (possibly several day writes) as a single undoable step. */
   const edit = (run: () => string | null) => {
     closePop();
     confirmPastEdit(() => {
-      const before = latestRef.current;
+      const before = planRef.current;
       batchRef.current = true;
+      refusedRef.current = false;
       let message: string | null = null;
       try { message = run(); } finally { batchRef.current = false; }
-      if (message === null) return;
+      if (message === null) {
+        if (refusedRef.current) showToast(t("toastTooManyParts"), false);
+        return;
+      }
       historyRef.current.push(before);
       if (historyRef.current.length > HISTORY_LIMIT) historyRef.current.shift();
       showToast(message, true);
@@ -499,56 +485,38 @@ export function BoardClient({
   const undo = () => {
     const snap = historyRef.current.pop();
     if (!snap) { showToast(t("toastNothingToUndo"), false); return; }
-    const current = latestRef.current;
-    const changed = changedEmployeeDays(
-      indexEmployeeDays(snap.state, snap.availability),
-      indexEmployeeDays(current.state, current.availability),
-    );
-    setAssignmentsState(snap.state);
-    setAvailability(snap.availability);
+    const changed = changedDays(snap, planRef.current);
+    setPlan(snap);
     const weekId = selectedWeek.id;
     for (const c of changed) {
-      const dateIso = weekDates[c.day as DayName];
-      if (dateIso) enqueue("restoreEmployeeDay", () => restoreEmployeeDay(c.employeeId, dateIso, weekId, c.state));
+      const dateIso = weekDates[c.day];
+      if (dateIso) enqueue("setEmployeeDay", () => setEmployeeDay(c.employeeId, dateIso, weekId, c.segments));
     }
     closePop();
     showToast(t("toastUndone"), false);
   };
 
   // ── Edits ─────────────────────────────────────────────────────────────────
-  /**
-   * Put one entry (a chip, or a free pool card when fromProjectId is null) on
-   * a site. A half that lands next to its own other half on the same site
-   * becomes one full day instead of two half chips.
-   */
-  const placeEntry = (employeeId: string, day: DayName, part: DayPart, fromProjectId: string | null, toProjectId: string) => {
-    if (part !== "full_day") {
-      const v = viewOf(employeeId, day);
-      const other = part === "pre_lunch" ? v.pm : v.am;
-      if (other?.kind === "site" && other.projectId === toProjectId) {
-        mergeDay(employeeId, day, cellOf(toProjectId, day, otherHalf(part)));
-        return;
-      }
-    }
-    const source = fromProjectId ? cellOf(fromProjectId, day, part) : poolCellOf(day, part);
-    assignToSite(employeeId, day, toProjectId, source, part);
+  const current = (employeeId: string, day: DayName) => dayOf(planRef.current, employeeId, day);
+  /** Write one day; a refused write (more than four parts) is remembered for the toast. */
+  const write = (employeeId: string, day: DayName, segments: Segment[]) => {
+    const ok = writeDay(employeeId, day, segments);
+    if (!ok) refusedRef.current = true;
+    return ok;
   };
 
-  /** Free pool entries of one person on one day (a whole day, or one free half). */
-  const freeOf = (employeeId: string, day: DayName) =>
-    freeEntries(apiBase(), day).filter((e) => e.employee.id === employeeId);
-
-  const placeMany = (employeeIds: string[], days: readonly DayName[], projectId: string) => {
+  /** Fill every free gap of these people on these days with a site. */
+  const placeMany = (ids: string[], days: readonly DayName[], projectId: string) => {
     let placedDays = 0;
     const placedPeople = new Set<string>();
     let skipped = 0;
-    for (const id of employeeIds) {
+    for (const id of ids) {
       let any = false;
       for (const day of days) {
         if (isPublicHoliday(day)) continue;
-        const entries = freeOf(id, day);
-        for (const e of entries) placeEntry(id, day, e.part, null, projectId);
-        if (entries.length) { placedDays++; any = true; }
+        const segs = current(id, day);
+        if (freeGaps(segs, dayLen).length === 0) continue;
+        if (write(id, day, fillGaps(segs, siteWhat(projectId), dayLen))) { placedDays++; any = true; }
       }
       if (any) placedPeople.add(id); else skipped++;
     }
@@ -561,47 +529,43 @@ export function BoardClient({
   const ops: BoardOps = {
     moveTo: (ref, toProjectId) => edit(() => {
       if (ref.projectId === toProjectId) return null;
-      placeEntry(ref.employeeId, ref.day, ref.part, ref.projectId, toProjectId);
+      if (!write(ref.employeeId, ref.day, overwrite(current(ref.employeeId, ref.day), ref, siteWhat(toProjectId), dayLen))) return null;
       return t("toastMoved", { name: nameOf(ref.employeeId), site: siteName(toProjectId), day: dayShort(ref.day) });
     }),
-    halfElsewhere: (ref, toProjectId, half) => edit(() => {
-      if (!ref.projectId || ref.projectId === toProjectId) return null;
-      splitDay(ref.employeeId, ref.day, fullDayDroppableId(ref.projectId, ref.day));
-      const from = half === "pre_lunch" ? preLunchDroppableId(ref.projectId, ref.day) : afterLunchDroppableId(ref.projectId, ref.day);
-      assignToSite(ref.employeeId, ref.day, toProjectId, from, half);
-      return t(half === "pre_lunch" ? "toastAmMoved" : "toastPmMoved", { name: nameOf(ref.employeeId), site: siteName(toProjectId), day: dayShort(ref.day) });
-    }),
-    extendToFullDay: (ref) => edit(() => {
+    setSpan: (ref, preset) => edit(() => {
       if (!ref.projectId) return null;
-      mergeDay(ref.employeeId, ref.day, cellOf(ref.projectId, ref.day, ref.part));
-      return t("toastFullDay", { name: nameOf(ref.employeeId), site: siteName(ref.projectId), day: dayShort(ref.day) });
+      const span = presetSpan(preset, dayLen);
+      const cleared = overwrite(current(ref.employeeId, ref.day), ref, null, dayLen);
+      if (!write(ref.employeeId, ref.day, overwrite(cleared, span, siteWhat(ref.projectId), dayLen))) return null;
+      return preset === "full"
+        ? t("toastFullDay", { name: nameOf(ref.employeeId), site: siteName(ref.projectId), day: dayShort(ref.day) })
+        : t("toastSpanSet", { name: nameOf(ref.employeeId), site: siteName(ref.projectId), span: spanLabel(span), day: dayShort(ref.day) });
     }),
     unassign: (ref) => edit(() => {
       if (!ref.projectId) return null;
-      sendToPool(ref.employeeId, ref.day, cellOf(ref.projectId, ref.day, ref.part), ref.part);
+      write(ref.employeeId, ref.day, overwrite(current(ref.employeeId, ref.day), ref, null, dayLen));
       return t("toastUnassigned", { name: nameOf(ref.employeeId), day: dayShort(ref.day) });
     }),
-    markAbsent: (employeeId, day, part, status) => edit(() => {
-      markAvailability(employeeId, day, status, part);
-      return t("toastAbsent", { name: nameOf(employeeId), status: absenceName(status), day: dayShort(day), half: part === "full_day" ? "" : part === "pre_lunch" ? t("am") : t("pm") });
+    markAbsent: (ref, status) => edit(() => {
+      if (!write(ref.employeeId, ref.day, overwrite(current(ref.employeeId, ref.day), ref, absenceWhat(status), dayLen))) return null;
+      return t("toastAbsent", { name: nameOf(ref.employeeId), status: absenceName(status), day: dayShort(ref.day), half: partSuffix(ref) });
     }),
-    clearAbsent: (employeeId, day, part) => edit(() => {
-      clearAvailability(employeeId, day, part);
-      return t("toastAbsenceRemoved", { name: nameOf(employeeId), day: dayShort(day) });
+    clearAbsent: (ref) => edit(() => {
+      write(ref.employeeId, ref.day, overwrite(current(ref.employeeId, ref.day), ref, null, dayLen));
+      return t("toastAbsenceRemoved", { name: nameOf(ref.employeeId), day: dayShort(ref.day) });
     }),
     weekAbsent: (employeeId, status) => edit(() => {
       let touched = 0, replaced = 0;
       for (const day of DAYS) {
         if (isPublicHoliday(day)) continue;
-        const v = viewOf(employeeId, day);
+        const segs = current(employeeId, day);
         if (status) {
-          if ([v.full, v.am, v.pm].some((x) => x?.kind === "site")) replaced++;
-          markAvailability(employeeId, day, status, "full_day");
+          if (segs.some((s) => s.kind === "site")) replaced++;
+          write(employeeId, day, [{ startMin: 0, endMin: dayLen, ...absenceWhat(status) }]);
           touched++;
-        } else {
-          for (const [part, x] of [["full_day", v.full], ["pre_lunch", v.am], ["after_lunch", v.pm]] as const) {
-            if (x?.kind === "absent") { clearAvailability(employeeId, day, part); touched++; }
-          }
+        } else if (segs.some((s) => s.kind !== "site")) {
+          write(employeeId, day, segs.filter((s) => s.kind === "site"));
+          touched++;
         }
       }
       if (!touched) return null;
@@ -609,22 +573,29 @@ export function BoardClient({
         ? t("toastWeekAbsent", { name: nameOf(employeeId), status: absenceName(status), replaced })
         : t("toastAbsencesCleared", { name: nameOf(employeeId) });
     }),
-    placeOnDay: (employeeIds, day, projectId) => {
+    placeOnDay: (ids, day, projectId) => {
       setSelection(new Set());
       setPoolOpen(false);
       edit(() => {
-        const r = placeMany(employeeIds, [day], projectId);
-        if (!r.placedDays) { showToast(t("toastNonePlaced"), false); return null; }
-        return t("toastPlaced", { who: who(employeeIds, r.placedPeople), site: siteName(projectId), day: dayShort(day), skipped: r.skipped });
+        const r = placeMany(ids, [day], projectId);
+        if (!r.placedDays) { if (!refusedRef.current) showToast(t("toastNonePlaced"), false); return null; }
+        return t("toastPlaced", { who: who(ids, r.placedPeople), site: siteName(projectId), day: dayShort(day), skipped: r.skipped });
       });
     },
-    placeWeek: (employeeIds, projectId) => {
+    placeWeek: (ids, projectId) => {
       setSelection(new Set());
       setPoolOpen(false);
       edit(() => {
-        const r = placeMany(employeeIds, DAYS, projectId);
-        if (!r.placedDays) { showToast(t("toastNoFreeDays"), false); return null; }
-        return t("toastPlacedWeek", { who: who(employeeIds, r.placedPeople), site: siteName(projectId), days: r.placedDays });
+        const r = placeMany(ids, DAYS, projectId);
+        if (!r.placedDays) { if (!refusedRef.current) showToast(t("toastNoFreeDays"), false); return null; }
+        return t("toastPlacedWeek", { who: who(ids, r.placedPeople), site: siteName(projectId), days: r.placedDays });
+      });
+    },
+    saveDay: (employeeId, day, segments) => {
+      setEditor(null);
+      edit(() => {
+        if (!write(employeeId, day, segments)) return null;
+        return t("toastDaySaved", { name: nameOf(employeeId), day: dayShort(day), count: segments.length });
       });
     },
     undo,
@@ -643,15 +614,8 @@ export function BoardClient({
   const [holdingTransition, setHoldingTransition] = useState<{ projectId: string; assignmentCount: number } | null>(null);
   const [applyingStatusChange, setApplyingStatusChange] = useState(false);
 
-  const countProjectAssignments = (projectId: string) => {
-    let n = 0;
-    for (const day of DAYS) {
-      n += (assignmentsState[fullDayDroppableId(projectId, day)] ?? []).length;
-      n += (assignmentsState[preLunchDroppableId(projectId, day)] ?? []).length;
-      n += (assignmentsState[afterLunchDroppableId(projectId, day)] ?? []).length;
-    }
-    return n;
-  };
+  const countProjectAssignments = (projectId: string) =>
+    DAYS.reduce((n, day) => n + (siteCells.get(`${projectId}|${day}`)?.length ?? 0), 0);
 
   function handleStatusTransition(projectId: string, toStatus: ProjectStatus) {
     if (getSuperStatus(toStatus) === "completed") {
@@ -686,15 +650,12 @@ export function BoardClient({
     try {
       await setSiteTransition(holdingTransition.projectId, selectedWeek.param, "on_hold");
       await clearProjectAssignmentsForWeek(holdingTransition.projectId, selectedWeek.id);
-      setAssignmentsState((prev) => {
-        const next = { ...prev };
-        for (const day of DAYS) {
-          next[fullDayDroppableId(holdingTransition.projectId, day)] = [];
-          next[preLunchDroppableId(holdingTransition.projectId, day)] = [];
-          next[afterLunchDroppableId(holdingTransition.projectId, day)] = [];
-        }
-        return next;
-      });
+      const next: Plan = {};
+      for (const [key, segs] of Object.entries(planRef.current)) {
+        const kept = segs.filter((x) => x.projectId !== holdingTransition.projectId);
+        if (kept.length) next[key] = kept;
+      }
+      setPlan(next);
       setHoldingTransition(null);
       router.refresh();
     } finally {
@@ -703,20 +664,42 @@ export function BoardClient({
   };
 
   // ── Drag and drop ─────────────────────────────────────────────────────────
+  // A draggable is one part of a person's day (its start minute): a chip in a
+  // site cell, or a free gap in the Available panel. Dropping on a site puts
+  // that span there; dropping a chip on the panel frees its span.
   const onDragStart = (start: DragStart) => {
-    onBoardDragStart(start);
+    setDraggingDay(getDayFromDroppableId(start.source.droppableId) || null);
     closePop();
   };
   const onDragEnd = (result: DropResult) => {
-    clearDragging();
+    setDraggingDay(null);
     const { destination, source, draggableId } = result;
     if (!destination) return;
-    const { employeeId, day, dayPart } = parseFromDraggableId(draggableId);
+    const { employeeId, day, startMin } = parseFromDraggableId(draggableId);
     if (getDayFromDroppableId(destination.droppableId) !== day) return;
+    const dayName = day as DayName;
     const fromProjectId = getProjectIdFromDroppableId(source.droppableId);
+    const fromAbsence = getAbsenceFromDroppableId(source.droppableId);
     const toProjectId = getProjectIdFromDroppableId(destination.droppableId);
-    const ref: ChipRef = { employeeId, day: day as DayName, part: dayPart, projectId: fromProjectId };
-    if (!toProjectId) { if (fromProjectId) ops.unassign(ref); return; }
+    const toAbsence = getAbsenceFromDroppableId(destination.droppableId);
+    const segs = current(employeeId, dayName);
+    const span = fromProjectId || fromAbsence
+      ? segs.find((x) => x.startMin === startMin)
+      : freeGaps(segs, dayLen).find((g) => g.startMin === startMin);
+    if (!span) return;
+    const ref: ChipRef = { employeeId, day: dayName, startMin: span.startMin, endMin: span.endMin, projectId: fromProjectId };
+    if (toAbsence) {
+      const employee = employeeById.get(employeeId);
+      if (toAbsence === fromAbsence) return;
+      if (toAbsence === "school" && !(employee && isApprentice(employee))) { showToast(t("toastSchoolApprenticesOnly"), false); return; }
+      ops.markAbsent(ref, toAbsence);
+      return;
+    }
+    if (!toProjectId) {
+      if (fromProjectId) ops.unassign(ref);
+      else if (fromAbsence) ops.clearAbsent(ref);
+      return;
+    }
     if (toProjectId !== fromProjectId) ops.moveTo(ref, toProjectId);
   };
 
@@ -734,7 +717,7 @@ export function BoardClient({
     if (target.type === "site") {
       setViewState("sites");
       // Make sure the row is rendered: open the folded group it sits in.
-      if (!rowHasAssignments(assignmentsState, target.id) && !pinned.has(target.id)) {
+      if (!rowHasAssignments(target.id) && !pinned.has(target.id)) {
         setExpandedGroups((prev) => new Set([...prev, statusOf(target.id) === "on_hold" ? "hold" : "empty"]));
       }
     } else {
@@ -775,11 +758,22 @@ export function BoardClient({
       projects: visibleProjects,
       projectById,
       statusOf,
-      state: assignmentsState,
-      availability,
-      slots,
-      viewOf,
+      plan,
+      dayLen,
+      workdayStart,
+      dayOf: (employeeId, day) => dayOf(plan, employeeId, day),
+      gapsOf: (employeeId, day) => freeGaps(dayOf(plan, employeeId, day), dayLen),
+      cellPeople: (projectId, day) =>
+        (siteCells.get(`${projectId}|${day}`) ?? [])
+          .flatMap((c) => {
+            const employee = employeeById.get(c.employeeId);
+            return employee ? [{ employee, segment: c.segment }] : [];
+          })
+          .sort((a, b) => a.segment.startMin - b.segment.startMin || byName(a, b)),
       statsOf: (day) => stats[day],
+      spanLabel,
+      spanShort,
+      duration: (minutes) => formatDuration(minutes, locale),
       dayShort,
       dayLong,
       dayDate,
@@ -787,7 +781,7 @@ export function BoardClient({
       holidayOf: (day) => getHolidayType(day),
       noteCount,
       bumpNoteCount,
-      isOccupied: (projectId) => rowHasAssignments(assignmentsState, projectId),
+      isOccupied: rowHasAssignments,
       selectedDay,
       setSelectedDay: (day) => { setSelectedDay(day); setSelection(new Set()); },
       view,
@@ -818,6 +812,9 @@ export function BoardClient({
       popAnchor,
       openPop,
       closePop,
+      editor,
+      openEditor: (state) => { closePop(); setEditor(state); },
+      closeEditor: () => setEditor(null),
       ops,
       filterLabel,
       isPhone,
@@ -890,6 +887,7 @@ export function BoardClient({
           </div>
         )}
         <BoardPopover />
+        {editor && <DayEditor key={`${editor.employeeId}|${editor.day}`} state={editor} />}
         {paletteOpen && <CommandPalette onClose={() => setPaletteOpen(false)} onJump={jump} />}
       </div>
 

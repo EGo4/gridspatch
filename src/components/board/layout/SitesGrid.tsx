@@ -4,20 +4,21 @@
 // site column. Sites are grouped (pinned · active or per site manager ·
 // empty this week · on hold); the last two fold away. A site that still
 // holds people is never folded away — on hold or not — so nobody planned
-// is hidden.
+// is hidden. Below the sites, three absence rows (school · sick · vacation)
+// list who is away each day; dropping someone there marks that span absent.
 
 import { Draggable, Droppable } from "@hello-pangea/dnd";
+import type { CSSProperties } from "react";
 import { useTranslations } from "next-intl";
 import { DAYS, type DayName } from "~/lib/constants";
-import type { DayPart, Project } from "~/types";
-import { afterLunchDroppableId, fullDayDroppableId, getDraggableId, preLunchDroppableId } from "../boardIds";
-import { useBoard, shortName, type BoardApi } from "./boardApi";
+import type { Project } from "~/types";
+import { spanLength, type AbsenceKind } from "~/lib/daySegments";
+import { absenceDroppableId, getDraggableId, siteDroppableId } from "../boardIds";
+import { isApprentice, useBoard, shortName } from "./boardApi";
 import { DayHeader } from "./DayHeader";
-import { Avatar, ChevronIcon, CopyIcon, NoteBadge, PlusIcon, StarIcon } from "./parts";
+import { Avatar, ChevronIcon, CopyIcon, MiniTimeline, NoteBadge, PlusIcon, StarIcon, siteStyle } from "./parts";
 
 type Group = { key: string; title: string; sites: Project[]; foldable?: boolean };
-
-const PART_CLASS: Record<DayPart, string> = { full_day: "", pre_lunch: "am", after_lunch: "pm" };
 
 export function useSiteGroups(): Group[] {
   const t = useTranslations("Board");
@@ -68,6 +69,7 @@ export function SitesGrid() {
       {groups.length === 0 && (
         <div className="gb-grp"><div className="gb-grp-in"><span className="peek">{t("noSites")}</span></div></div>
       )}
+      <AbsenceBlock />
     </div>
   );
 }
@@ -102,14 +104,12 @@ function SiteRow({ site }: { site: Project }) {
   const readOnly = status === "on_hold";
   const pinned = b.pinned.has(site.id);
   const menuOpen = b.pop?.kind === "site" && b.pop.projectId === site.id;
-  let personDays = 0;
-  for (const day of DAYS) {
-    personDays += (b.state[fullDayDroppableId(site.id, day)] ?? []).length;
-    personDays += ((b.state[preLunchDroppableId(site.id, day)] ?? []).length + (b.state[afterLunchDroppableId(site.id, day)] ?? []).length) / 2;
-  }
+  let minutes = 0;
+  for (const day of DAYS) for (const p of b.cellPeople(site.id, day)) minutes += spanLength(p.segment);
+  const personDays = Math.round((minutes / b.dayLen) * 10) / 10;
 
   return (
-    <div className={`gb-row ${readOnly ? "dim" : ""}`} data-row={site.id} role="row">
+    <div className={`gb-row tinted ${readOnly ? "dim" : ""}`} data-row={site.id} role="row" style={siteStyle(site.id)}>
       <div
         className="gb-sitecell"
         onClick={(e) => {
@@ -157,18 +157,10 @@ function SiteRow({ site }: { site: Project }) {
   );
 }
 
-function cellEntries(b: BoardApi, projectId: string, day: DayName) {
-  return [
-    ...(b.state[fullDayDroppableId(projectId, day)] ?? []).map((e) => ({ employee: e.employee, part: "full_day" as const })),
-    ...(b.state[preLunchDroppableId(projectId, day)] ?? []).map((e) => ({ employee: e.employee, part: "pre_lunch" as const })),
-    ...(b.state[afterLunchDroppableId(projectId, day)] ?? []).map((e) => ({ employee: e.employee, part: "after_lunch" as const })),
-  ].sort((x, y) => (x.part === y.part ? x.employee.name.localeCompare(y.employee.name) : 0));
-}
-
 function SiteCell({ site, day, readOnly }: { site: Project; day: DayName; readOnly: boolean }) {
   const t = useTranslations("Board");
   const b = useBoard();
-  const entries = cellEntries(b, site.id, day);
+  const entries = b.cellPeople(site.id, day);
   const holiday = b.holidayOf(day) === "public_holiday";
   const blocked = holiday || readOnly;
   const selecting = b.selection.size > 0;
@@ -176,7 +168,7 @@ function SiteCell({ site, day, readOnly }: { site: Project; day: DayName; readOn
   const dragOther = Boolean(b.draggingDay && b.draggingDay !== day);
 
   return (
-    <Droppable droppableId={fullDayDroppableId(site.id, day)} type={day} direction="horizontal" isDropDisabled={blocked}>
+    <Droppable droppableId={siteDroppableId(site.id, day)} type={day} isDropDisabled={blocked}>
       {(provided, snapshot) => (
         <div
           ref={provided.innerRef}
@@ -192,42 +184,50 @@ function SiteCell({ site, day, readOnly }: { site: Project; day: DayName; readOn
           {b.density === "counts" ? (
             entries.length > 0 && (
               <div className="gb-ov" title={entries.map((e) => e.employee.name).join(", ")}>
-                <b>{entries.reduce((n, e) => n + (e.part === "full_day" ? 1 : 0.5), 0)}</b>
-                <span className="bars">{entries.map((e) => <i key={`${e.employee.id}-${e.part}`} className={PART_CLASS[e.part]} />)}</span>
+                <b>{Math.round((entries.reduce((n, e) => n + spanLength(e.segment), 0) / b.dayLen) * 10) / 10}</b>
+                <span className="bars">
+                  {entries.map((e) => <i key={`${e.employee.id}-${e.segment.startMin}`} className={spanLength(e.segment) < b.dayLen ? "part" : ""} />)}
+                </span>
               </div>
             )
           ) : (
-            entries.map((entry, index) => (
-              <Draggable
-                key={`${entry.employee.id}-${entry.part}`}
-                draggableId={getDraggableId(entry.employee.id, day, entry.part)}
-                index={index}
-                isDragDisabled={holiday || selecting}
-                // The chip is a <button> (click opens its menu); without this the
-                // library refuses to start a drag on an interactive element.
-                disableInteractiveElementBlocking
-              >
-                {(drag, dragSnapshot) => (
-                  <button
-                    type="button"
-                    ref={drag.innerRef}
-                    {...drag.draggableProps}
-                    {...drag.dragHandleProps}
-                    className={`gb-chip ${PART_CLASS[entry.part]} ${dragSnapshot.isDragging ? "dragging" : ""}`}
-                    title={`${entry.employee.name}${entry.part !== "full_day" ? ` · ${entry.part === "pre_lunch" ? t("am") : t("pm")}` : ""}`}
-                    onClick={(e) => {
-                      if (selecting) return;
-                      b.openPop({ kind: "chip", ref: { employeeId: entry.employee.id, day, part: entry.part, projectId: site.id }, mode: "move" }, e.currentTarget);
-                    }}
-                  >
-                    <Avatar employee={entry.employee} />
-                    {entry.part !== "full_day" && <span className="pt">{entry.part === "pre_lunch" ? t("am") : t("pm")}</span>}
-                    <span className="cn">{b.density === "roomy" ? entry.employee.name : shortName(entry.employee.name)}</span>
-                    <NoteBadge count={b.noteCount(entry.employee.id, day, entry.part)} />
-                  </button>
-                )}
-              </Draggable>
-            ))
+            entries.map((entry, index) => {
+              const seg = entry.segment;
+              const whole = seg.startMin === 0 && seg.endMin >= b.dayLen;
+              const ref = { employeeId: entry.employee.id, day, startMin: seg.startMin, endMin: seg.endMin, projectId: site.id };
+              return (
+                <Draggable
+                  key={`${entry.employee.id}-${seg.startMin}`}
+                  draggableId={getDraggableId(entry.employee.id, day, seg.startMin)}
+                  index={index}
+                  isDragDisabled={holiday || selecting}
+                  // The chip is a <button> (click opens its menu); without this the
+                  // library refuses to start a drag on an interactive element.
+                  disableInteractiveElementBlocking
+                >
+                  {(drag, dragSnapshot) => (
+                    <button
+                      type="button"
+                      ref={drag.innerRef}
+                      {...drag.draggableProps}
+                      {...drag.dragHandleProps}
+                      className={`gb-chip ${whole ? "" : "part"} ${dragSnapshot.isDragging ? "dragging" : ""}`}
+                      title={`${entry.employee.name}${whole ? "" : ` · ${b.spanLabel(seg)} · ${b.duration(spanLength(seg))}`}`}
+                      onClick={(e) => {
+                        if (selecting) return;
+                        b.openPop({ kind: "chip", ref }, e.currentTarget);
+                      }}
+                    >
+                      <Avatar employee={entry.employee} />
+                      <span className="cn">{b.density === "roomy" ? entry.employee.name : shortName(entry.employee.name)}</span>
+                      {!whole && <span className="pt">{b.spanShort(seg)}</span>}
+                      <NoteBadge count={b.noteCount(entry.employee.id, day, seg)} />
+                      {!whole && <MiniTimeline segments={b.dayOf(entry.employee.id, day)} dayLen={b.dayLen} focus={seg} />}
+                    </button>
+                  )}
+                </Draggable>
+              );
+            })
           )}
           {provided.placeholder}
           {canPlace && (
@@ -244,6 +244,126 @@ function SiteCell({ site, day, readOnly }: { site: Project; day: DayName; readOn
               <CopyIcon />
             </button>
           )}
+        </div>
+      )}
+    </Droppable>
+  );
+}
+
+// ── Absence rows ────────────────────────────────────────────────────────────
+
+const absenceStyle = (kind: AbsenceKind) => ({ "--rc": `var(--color-${kind}-txt)` }) as CSSProperties;
+
+function AbsenceBlock() {
+  const t = useTranslations("Board");
+  const b = useBoard();
+  // School only exists for apprentices; without any, the row is noise.
+  const kinds: AbsenceKind[] = b.employees.some(isApprentice) ? ["school", "sick", "vacation"] : ["sick", "vacation"];
+  return (
+    <>
+      <div className="gb-grp" role="row">
+        <div className="gb-grp-in"><h3>{t("absent")}</h3></div>
+      </div>
+      {kinds.map((kind) => <AbsenceRow key={kind} kind={kind} />)}
+    </>
+  );
+}
+
+function absencePeople(b: ReturnType<typeof useBoard>, kind: AbsenceKind, day: DayName) {
+  return b.employees
+    .flatMap((employee) => b.dayOf(employee.id, day).filter((s) => s.kind === kind).map((segment) => ({ employee, segment })))
+    .sort((x, y) => x.employee.name.localeCompare(y.employee.name) || x.segment.startMin - y.segment.startMin);
+}
+
+function AbsenceRow({ kind }: { kind: AbsenceKind }) {
+  const t = useTranslations("Board");
+  const b = useBoard();
+  let minutes = 0;
+  for (const day of DAYS) for (const p of absencePeople(b, kind, day)) minutes += spanLength(p.segment);
+  const personDays = Math.round((minutes / b.dayLen) * 10) / 10;
+  return (
+    <div className="gb-row tinted gb-absrow" data-row={`absent:${kind}`} role="row" style={absenceStyle(kind)}>
+      <div className="gb-sitecell">
+        {/* Keeps the name aligned with the site names next to their pin. */}
+        <span className="gb-pin" aria-hidden="true" style={{ visibility: "hidden" }}><StarIcon /></span>
+        <div className="gb-sinfo">
+          <span className="gb-sname static">
+            <span className={`gb-sdot abs ${kind}`} />
+            <span className="nm">{t(`absence_${kind}`)}</span>
+          </span>
+          <div className="gb-smeta">
+            {personDays > 0 && <span title={t("personDaysTitle", { count: personDays })}>{t("personDays", { count: personDays })}</span>}
+          </div>
+        </div>
+      </div>
+      {DAYS.map((day) => <AbsenceCell key={day} kind={kind} day={day} />)}
+    </div>
+  );
+}
+
+function AbsenceCell({ kind, day }: { kind: AbsenceKind; day: DayName }) {
+  const b = useBoard();
+  const entries = absencePeople(b, kind, day);
+  const blocked = b.holidayOf(day) === "public_holiday";
+  const selecting = b.selection.size > 0;
+  const dragOther = Boolean(b.draggingDay && b.draggingDay !== day);
+
+  return (
+    <Droppable droppableId={absenceDroppableId(kind, day)} type={day} isDropDisabled={blocked}>
+      {(provided, snapshot) => (
+        <div
+          ref={provided.innerRef}
+          {...provided.droppableProps}
+          role="gridcell"
+          className={`gb-cell ${day === b.selectedDay ? "col-sel" : ""} ${blocked ? "blocked" : ""} ${snapshot.isDraggingOver ? "over" : ""} ${dragOther ? "drag-other" : ""} ${selecting ? "no-place" : ""}`}
+        >
+          {b.density === "counts" ? (
+            entries.length > 0 && (
+              <div className="gb-ov" title={entries.map((e) => e.employee.name).join(", ")}>
+                <b>{Math.round((entries.reduce((n, e) => n + spanLength(e.segment), 0) / b.dayLen) * 10) / 10}</b>
+                <span className="bars">
+                  {entries.map((e) => <i key={`${e.employee.id}-${e.segment.startMin}`} className={spanLength(e.segment) < b.dayLen ? "part" : ""} />)}
+                </span>
+              </div>
+            )
+          ) : (
+            entries.map((entry, index) => {
+              const seg = entry.segment;
+              const whole = seg.startMin === 0 && seg.endMin >= b.dayLen;
+              const ref = { employeeId: entry.employee.id, day, startMin: seg.startMin, endMin: seg.endMin };
+              return (
+                <Draggable
+                  key={`${entry.employee.id}-${seg.startMin}`}
+                  draggableId={getDraggableId(entry.employee.id, day, seg.startMin)}
+                  index={index}
+                  isDragDisabled={blocked || selecting}
+                  disableInteractiveElementBlocking
+                >
+                  {(drag, dragSnapshot) => (
+                    <button
+                      type="button"
+                      ref={drag.innerRef}
+                      {...drag.draggableProps}
+                      {...drag.dragHandleProps}
+                      className={`gb-chip ${whole ? "" : "part"} ${dragSnapshot.isDragging ? "dragging" : ""}`}
+                      title={`${entry.employee.name}${whole ? "" : ` · ${b.spanLabel(seg)} · ${b.duration(spanLength(seg))}`}`}
+                      onClick={(e) => {
+                        if (selecting) return;
+                        b.openPop({ kind: "absent", ref, status: kind }, e.currentTarget);
+                      }}
+                    >
+                      <Avatar employee={entry.employee} />
+                      <span className="cn">{b.density === "roomy" ? entry.employee.name : shortName(entry.employee.name)}</span>
+                      {!whole && <span className="pt">{b.spanShort(seg)}</span>}
+                      <NoteBadge count={b.noteCount(entry.employee.id, day, seg)} />
+                      {!whole && <MiniTimeline segments={b.dayOf(entry.employee.id, day)} dayLen={b.dayLen} focus={seg} />}
+                    </button>
+                  )}
+                </Draggable>
+              );
+            })
+          )}
+          {provided.placeholder}
         </div>
       )}
     </Droppable>

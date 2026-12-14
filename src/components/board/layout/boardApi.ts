@@ -7,38 +7,48 @@
 
 import { createContext, useContext } from "react";
 import type { DayName } from "~/lib/constants";
-import type { DayPart, Employee, HolidayType, Project, ProjectStatus } from "~/types";
-import type { AssignmentsState, AvailabilityState, AvailabilityStatus, DayStats, EmployeeDayView, SlotMap } from "../boardModel";
+import type { DayPreset, Segment, Span } from "~/lib/daySegments";
+import type { Employee, HolidayType, Project, ProjectStatus } from "~/types";
+import type { AvailabilityStatus, DayStats, Plan } from "../boardModel";
 
 export type Density = "roomy" | "compact" | "counts";
 export type BoardView = "sites" | "people";
 export type PeopleFilter = "all" | "free" | "absent";
-/** Where a chip lives: a site, or null for the pool (free). */
-export type ChipRef = { employeeId: string; day: DayName; part: DayPart; projectId: string | null };
+/** One part of one person's day: a segment, or a free gap. */
+export type SpanRef = { employeeId: string; day: DayName; startMin: number; endMin: number };
+/** A part on a site, or a free gap (projectId null). */
+export type ChipRef = SpanRef & { projectId: string | null };
 
 export type PopState =
-  | { kind: "chip"; ref: ChipRef; mode: "move" | "am" | "pm" }
-  | { kind: "free"; employeeId: string; day: DayName; part: DayPart }
-  | { kind: "absent"; employeeId: string; day: DayName; part: DayPart; status: AvailabilityStatus }
+  | { kind: "chip"; ref: ChipRef }
+  | { kind: "free"; ref: SpanRef }
+  | { kind: "absent"; ref: SpanRef; status: AvailabilityStatus }
   | { kind: "person"; employeeId: string }
   | { kind: "site"; projectId: string }
   | { kind: "day"; day: DayName }
-  | { kind: "notes"; employeeId: string; day: DayName; part: DayPart; back: PopState | null }
+  /** span null = notes about the whole day. */
+  | { kind: "notes"; employeeId: string; day: DayName; span: Span | null; back: PopState | null }
   // Phone only: pick a free person for a site, and one person's day.
   | { kind: "addPerson"; projectId: string; day: DayName }
   | { kind: "personDay"; employeeId: string; day: DayName };
 
+/** The day editor ("Tag aufteilen…"): one person's day, opened with one part focused. */
+export type EditorState = { employeeId: string; day: DayName; focusStart: number | null };
+
 export type BoardOps = {
+  /** Put a part (a site chip or a free gap) on a site, keeping its time span. */
   moveTo: (ref: ChipRef, toProjectId: string) => void;
-  /** Full-day chip: send one half to another site, the other half stays. */
-  halfElsewhere: (ref: ChipRef, toProjectId: string, half: "pre_lunch" | "after_lunch") => void;
-  extendToFullDay: (ref: ChipRef) => void;
+  /** Whole-day chip: send one half to another site, the other half stays. */
+  /** Give a chip one of the preset spans (whole day, morning, afternoon). */
+  setSpan: (ref: ChipRef, preset: DayPreset) => void;
   unassign: (ref: ChipRef) => void;
-  markAbsent: (employeeId: string, day: DayName, part: DayPart, status: AvailabilityStatus) => void;
-  clearAbsent: (employeeId: string, day: DayName, part: DayPart) => void;
+  markAbsent: (ref: SpanRef, status: AvailabilityStatus) => void;
+  clearAbsent: (ref: SpanRef) => void;
   weekAbsent: (employeeId: string, status: AvailabilityStatus | null) => void;
   placeOnDay: (employeeIds: string[], day: DayName, projectId: string) => void;
   placeWeek: (employeeIds: string[], projectId: string) => void;
+  /** The day editor's save: the person's whole day at once. */
+  saveDay: (employeeId: string, day: DayName, segments: Segment[]) => void;
   undo: () => void;
   transitionSite: (projectId: string, to: ProjectStatus) => void;
   requestCopyDay: (sourceDay: DayName, targetDay: DayName) => void;
@@ -50,6 +60,8 @@ export type BoardOps = {
   clearFilter: () => void;
 };
 
+export type CellPerson = { employee: Employee; segment: Segment };
+
 export type BoardApi = {
   employees: Employee[];
   employeeById: Map<string, Employee>;
@@ -58,19 +70,33 @@ export type BoardApi = {
   /** Every board site, filtered or not — people can be on a filtered-out site. */
   projectById: Map<string, Project>;
   statusOf: (projectId: string) => ProjectStatus;
-  state: AssignmentsState;
-  availability: AvailabilityState;
-  slots: SlotMap;
-  viewOf: (employeeId: string, day: DayName) => EmployeeDayView;
+  plan: Plan;
+  /** Length of a full working day in minutes (hoursPerDay × 60). */
+  dayLen: number;
+  /** Clock time the day starts (minutes after midnight), or null to show durations. */
+  workdayStart: number | null;
+  /** One person's segments on a day (sorted, normalized). */
+  dayOf: (employeeId: string, day: DayName) => Segment[];
+  /** One person's free gaps on a day. */
+  gapsOf: (employeeId: string, day: DayName) => Span[];
+  /** Who is on a site on a day, by name. */
+  cellPeople: (projectId: string, day: DayName) => CellPerson[];
   statsOf: (day: DayName) => DayStats;
+  /** "07:00–11:00", or "4 h" without a workday start. */
+  spanLabel: (span: Span) => string;
+  /** Short form for chips: "7–11", or "4 h". */
+  spanShort: (span: Span) => string;
+  /** "4 h", "1,5 h", "30 min". */
+  duration: (minutes: number) => string;
   /** "Mon" / "Monday" / "14.12." for a board day. */
   dayShort: (day: DayName) => string;
   dayLong: (day: DayName) => string;
   dayDate: (day: DayName) => string;
   holidayOf: (day: DayName) => HolidayType | null;
-  noteCount: (employeeId: string, day: DayName, part: DayPart) => number;
-  /** Adjust the cached note count after an add/delete; scope "full_day" = whole-day note. */
-  bumpNoteCount: (employeeId: string, day: DayName, scope: DayPart, delta: number) => void;
+  /** Notes about this span (plus whole-day notes); span null = every note of the day. */
+  noteCount: (employeeId: string, day: DayName, span: Span | null) => number;
+  /** Adjust the cached note count after an add/delete; span null = whole-day note. */
+  bumpNoteCount: (employeeId: string, day: DayName, span: Span | null, delta: number) => void;
   dateIsoOf: (day: DayName) => string;
   isOccupied: (projectId: string) => boolean;
   selectedDay: DayName;
@@ -99,6 +125,9 @@ export type BoardApi = {
   popAnchor: DOMRect | null;
   openPop: (pop: PopState, anchor: Element | DOMRect | null) => void;
   closePop: () => void;
+  editor: EditorState | null;
+  openEditor: (state: EditorState) => void;
+  closeEditor: () => void;
   ops: BoardOps;
   filterLabel: string | null;
   isPhone: boolean;

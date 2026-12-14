@@ -1,24 +1,34 @@
 // src/components/board/layout/PeopleGrid.tsx
 //
 // People view: one row per person, one column per day — the same plan as the
-// Sites view, pivoted. Each day shows one slot for a full day, or AM and PM
-// slots when the day is split. Clicking a slot opens the matching menu; the
-// name opens the whole-week absence menu.
+// Sites view, pivoted. Each day is a small timeline of the person's parts
+// (up to four: sites, absences, free gaps), each as wide as its share of the
+// day. Clicking a part opens the matching menu; the name opens the
+// whole-week absence menu.
 
 import { useTranslations } from "next-intl";
 import { DAYS, type DayName } from "~/lib/constants";
-import type { DayPart, Employee } from "~/types";
-import type { Placement } from "../boardModel";
+import { spanLength, type Segment, type Span } from "~/lib/daySegments";
+import type { Employee } from "~/types";
 import { useBoard, isApprentice, type BoardApi, type PeopleFilter } from "./boardApi";
 import { DayHeader } from "./DayHeader";
-import { Avatar, NoteBadge } from "./parts";
+import { Avatar, NoteBadge, siteStyle, whatStyle } from "./parts";
 
-const fmt = (n: number) => (Number.isInteger(n) ? String(n) : n.toFixed(1));
+const fmt = (n: number) => (Number.isInteger(n) ? String(n) : String(Math.round(n * 10) / 10));
 
 export function keepPerson(b: BoardApi, employee: Employee, filter: PeopleFilter) {
-  if (filter === "free") return DAYS.some((d) => { const s = b.slots[employee.id]?.[d]; return s && (s.am === null || s.pm === null); });
-  if (filter === "absent") return DAYS.some((d) => { const s = b.slots[employee.id]?.[d]; return s && (s.am?.kind === "absent" || s.pm?.kind === "absent"); });
+  if (filter === "free") return DAYS.some((d) => b.gapsOf(employee.id, d).length > 0);
+  if (filter === "absent") return DAYS.some((d) => b.dayOf(employee.id, d).some((s) => s.kind !== "site"));
   return true;
+}
+
+/** A person's day as parts in time order: every segment, plus every free gap (segment null). */
+export type DayPartView = { span: Span; segment: Segment | null };
+export function partsOf(b: BoardApi, employeeId: string, day: DayName): DayPartView[] {
+  return [
+    ...b.dayOf(employeeId, day).map((segment) => ({ span: { startMin: segment.startMin, endMin: segment.endMin }, segment })),
+    ...b.gapsOf(employeeId, day).map((span) => ({ span, segment: null })),
+  ].sort((x, y) => x.span.startMin - y.span.startMin);
 }
 
 export function PeopleGrid() {
@@ -60,12 +70,9 @@ function PersonRow({ employee }: { employee: Employee }) {
   const t = useTranslations("Board");
   const b = useBoard();
   const menuOpen = b.pop?.kind === "person" && b.pop.employeeId === employee.id;
-  let planned = 0;
-  for (const d of DAYS) {
-    const s = b.slots[employee.id]?.[d];
-    if (s?.am?.kind === "site") planned += 0.5;
-    if (s?.pm?.kind === "site") planned += 0.5;
-  }
+  let minutes = 0;
+  for (const d of DAYS) for (const s of b.dayOf(employee.id, d)) if (s.kind === "site") minutes += spanLength(s);
+  const planned = minutes / b.dayLen;
   return (
     <div className="gb-row" data-row={employee.id} role="row">
       <div className="gb-pcell">
@@ -83,51 +90,69 @@ function PersonRow({ employee }: { employee: Employee }) {
           </span>
         </button>
       </div>
-      {DAYS.map((day) => {
-        const view = b.viewOf(employee.id, day);
-        return (
-          <div key={day} className={`gb-slot ${day === b.selectedDay ? "col-sel" : ""}`} role="gridcell">
-            {view.full || (!view.am && !view.pm)
-              ? <SlotButton employee={employee} day={day} part="full_day" value={view.full} />
-              : <>
-                  <div className="gb-half"><span className="hl am">{t("am")}</span><SlotButton employee={employee} day={day} part="pre_lunch" value={view.am} /></div>
-                  <div className="gb-half"><span className="hl pm">{t("pm")}</span><SlotButton employee={employee} day={day} part="after_lunch" value={view.pm} /></div>
-                </>}
-          </div>
-        );
-      })}
+      {DAYS.map((day) => (
+        <div key={day} className={`gb-slot ${day === b.selectedDay ? "col-sel" : ""}`} role="gridcell">
+          <DayStrip employee={employee} day={day} />
+        </div>
+      ))}
     </div>
   );
 }
 
-export function SlotButton({ employee, day, part, value }: { employee: Employee; day: DayName; part: DayPart; value: Placement | null }) {
+/** One person's day as a row of part buttons, each as wide as its share of the day. */
+export function DayStrip({ employee, day }: { employee: Employee; day: DayName }) {
+  const b = useBoard();
+  const parts = partsOf(b, employee.id, day);
+  return (
+    <div className="gb-strip">
+      {parts.map((p) => (
+        <SlotButton key={p.span.startMin} employee={employee} day={day} span={p.span} value={p.segment} share={spanLength(p.span) / b.dayLen} />
+      ))}
+    </div>
+  );
+}
+
+export function SlotButton({ employee, day, span, value, share = 1 }: {
+  employee: Employee; day: DayName; span: Span; value: Segment | null; share?: number;
+}) {
   const t = useTranslations("Board");
   const b = useBoard();
   const holiday = b.holidayOf(day) === "public_holiday";
-  const notes = <NoteBadge count={b.noteCount(employee.id, day, part)} />;
+  const whole = share >= 1;
+  const time = whole ? "" : b.spanLabel(span);
+  const notes = <NoteBadge count={b.noteCount(employee.id, day, span)} />;
+  const style = { flexGrow: spanLength(span), flexBasis: 0 };
+  const ref = { employeeId: employee.id, day, ...span };
+  // Narrow parts keep only their colour; the name and time are in the tooltip.
+  const narrow = share < 0.3;
 
   if (value === null) {
     return (
       <button
         type="button"
-        className="gb-schip free"
+        className={`gb-schip free ${narrow ? "narrow" : ""}`}
+        style={style}
         disabled={holiday}
-        title={holiday ? t("publicHoliday") : t("freePlan")}
-        aria-label={`${employee.name}, ${b.dayLong(day)}: ${t("freePlan")}`}
-        onClick={(e) => b.openPop({ kind: "free", employeeId: employee.id, day, part }, e.currentTarget)}
+        title={holiday ? t("publicHoliday") : [t("freePlan"), time].filter(Boolean).join(" · ")}
+        aria-label={`${employee.name}, ${b.dayLong(day)}${time ? `, ${time}` : ""}: ${t("freePlan")}`}
+        onClick={(e) => b.openPop({ kind: "free", ref }, e.currentTarget)}
       >
         <span>+</span>{notes}
       </button>
     );
   }
-  if (value.kind === "absent") {
+  if (value.kind !== "site") {
+    const label = t(`absence_${value.kind}`);
     return (
       <button
         type="button"
-        className={`gb-schip abs gb-abs-${value.status}`}
-        onClick={(e) => b.openPop({ kind: "absent", employeeId: employee.id, day, part, status: value.status }, e.currentTarget)}
+        className={`gb-schip abs gb-abs-${value.kind} ${narrow ? "narrow" : ""}`}
+        style={{ ...style, ...whatStyle(value) }}
+        title={[label, time].filter(Boolean).join(" · ")}
+        aria-label={`${employee.name}, ${b.dayLong(day)}${time ? `, ${time}` : ""}: ${label}`}
+        onClick={(e) => b.openPop({ kind: "absent", ref, status: value.kind }, e.currentTarget)}
       >
-        <span>{t(`absence_${value.status}`)}</span>{notes}
+        <span>{label}</span>{notes}
       </button>
     );
   }
@@ -135,9 +160,11 @@ export function SlotButton({ employee, day, part, value }: { employee: Employee;
   return (
     <button
       type="button"
-      className="gb-schip"
-      title={site?.name}
-      onClick={(e) => b.openPop({ kind: "chip", ref: { employeeId: employee.id, day, part, projectId: value.projectId }, mode: "move" }, e.currentTarget)}
+      className={`gb-schip site ${narrow ? "narrow" : ""}`}
+      style={{ ...style, ...siteStyle(value.projectId) }}
+      title={[site?.name, time].filter(Boolean).join(" · ")}
+      aria-label={`${employee.name}, ${b.dayLong(day)}${time ? `, ${time}` : ""}: ${site?.name ?? "—"}`}
+      onClick={(e) => b.openPop({ kind: "chip", ref: { ...ref, projectId: value.projectId } }, e.currentTarget)}
     >
       <span>{site?.name ?? "—"}</span>{notes}
     </button>

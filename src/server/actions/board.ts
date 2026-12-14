@@ -3,101 +3,40 @@
 import { z } from "zod";
 import { db } from "~/server/db";
 import * as mutations from "~/server/services/boardMutations";
-import type { DayPart } from "~/types";
+import { getCompanySettings } from "~/server/actions/settings";
 import { requireSession } from "~/server/better-auth/roles";
-import { zAvailabilityStatus, zDateIso, zDayPart, zHolidayType, zId } from "~/server/validation";
+import { zDateIso, zHolidayType, zId } from "~/server/validation";
+import { MAX_MINUTES, MAX_PARTS, validateDay, type Segment } from "~/lib/daySegments";
 
 // requireSession() on every export, unlike most action files. See the
 // board.ts note in CLAUDE.md: middleware now only checks cookie presence
 // (spoofable), so this is the actual authentication for board mutations —
 // not defense-in-depth on top of a real middleware check like elsewhere.
 
-export async function updateAssignment(
-  employeeId: string,
-  projectId: string | null,
-  dateIsoString: string,
-  weekId: string,
-  dayPart: DayPart = "full_day",
-) {
-  await requireSession();
-  employeeId = zId.parse(employeeId);
-  projectId = zId.nullable().parse(projectId);
-  dateIsoString = zDateIso.parse(dateIsoString);
-  weekId = zId.parse(weekId);
-  dayPart = z.enum(["full_day", "pre_lunch", "after_lunch"]).parse(dayPart);
-  return mutations.updateAssignment(db, employeeId, projectId, dateIsoString, weekId, dayPart);
-}
+const zMinute = z.number().int().min(0).max(MAX_MINUTES);
+const zSegment = z.discriminatedUnion("kind", [
+  z.object({ startMin: zMinute, endMin: zMinute, kind: z.literal("site"), projectId: zId }),
+  z.object({ startMin: zMinute, endMin: zMinute, kind: z.enum(["sick", "vacation", "school"]), projectId: z.null() }),
+]);
+/** A whole day: sorted, non-overlapping, on the raster, at most MAX_PARTS (validateDay). */
+const zDay = z
+  .array(zSegment)
+  .max(MAX_PARTS)
+  .superRefine((day, ctx) => {
+    const problem = validateDay(day);
+    if (problem) ctx.addIssue({ code: z.ZodIssueCode.custom, message: problem });
+  });
 
-export async function splitAssignment(
-  employeeId: string,
-  projectId: string | null,
-  dateIsoString: string,
-  weekId: string,
-) {
-  await requireSession();
-  employeeId = zId.parse(employeeId);
-  projectId = zId.nullable().parse(projectId);
-  dateIsoString = zDateIso.parse(dateIsoString);
-  weekId = zId.parse(weekId);
-  return mutations.splitAssignment(db, employeeId, projectId, dateIsoString, weekId);
-}
+const dayLength = async () => (await getCompanySettings()).hoursPerDay * 60;
 
-export async function mergeAssignment(
-  employeeId: string,
-  projectId: string | null,
-  dateIsoString: string,
-  weekId: string,
-) {
-  await requireSession();
-  employeeId = zId.parse(employeeId);
-  projectId = zId.nullable().parse(projectId);
-  dateIsoString = zDateIso.parse(dateIsoString);
-  weekId = zId.parse(weekId);
-  return mutations.mergeAssignment(db, employeeId, projectId, dateIsoString, weekId);
-}
-
-export async function setAvailability(
-  employeeId: string,
-  dateIso: string,
-  weekId: string,
-  status: "sick" | "vacation" | "school",
-  dayPart: DayPart = "full_day",
-) {
+/** Replace one person's whole day — every board edit and every undo. */
+export async function setEmployeeDay(employeeId: string, dateIso: string, weekId: string, segments: Segment[]) {
   await requireSession();
   employeeId = zId.parse(employeeId);
   dateIso = zDateIso.parse(dateIso);
   weekId = zId.parse(weekId);
-  status = zAvailabilityStatus.parse(status);
-  dayPart = zDayPart.parse(dayPart);
-  return mutations.setAvailability(db, employeeId, dateIso, weekId, status, dayPart);
-}
-
-export async function clearAvailability(employeeId: string, dateIso: string, dayPart: DayPart = "full_day") {
-  await requireSession();
-  employeeId = zId.parse(employeeId);
-  dateIso = zDateIso.parse(dateIso);
-  dayPart = zDayPart.parse(dayPart);
-  return mutations.clearAvailability(db, employeeId, dateIso, dayPart);
-}
-
-const zEmployeeDayState = z.object({
-  assignments: z.array(z.object({ dayPart: zDayPart, projectId: zId })).max(3),
-  absences: z.array(z.object({ dayPart: zDayPart, status: zAvailabilityStatus })).max(3),
-});
-
-/** Undo: replace one employee's whole day with an earlier state. */
-export async function restoreEmployeeDay(
-  employeeId: string,
-  dateIso: string,
-  weekId: string,
-  state: mutations.EmployeeDayState,
-) {
-  await requireSession();
-  employeeId = zId.parse(employeeId);
-  dateIso = zDateIso.parse(dateIso);
-  weekId = zId.parse(weekId);
-  state = zEmployeeDayState.parse(state);
-  return mutations.restoreEmployeeDay(db, employeeId, dateIso, weekId, state);
+  segments = zDay.parse(segments);
+  return mutations.setEmployeeDay(db, employeeId, dateIso, weekId, segments);
 }
 
 export async function copyWeekAssignments(
@@ -111,7 +50,7 @@ export async function copyWeekAssignments(
   targetWeekId = zId.parse(targetWeekId);
   sourceWeekStartIso = zDateIso.parse(sourceWeekStartIso);
   targetWeekStartIso = zDateIso.parse(targetWeekStartIso);
-  return mutations.copyWeekAssignments(db, sourceWeekId, targetWeekId, sourceWeekStartIso, targetWeekStartIso);
+  return mutations.copyWeekAssignments(db, sourceWeekId, targetWeekId, sourceWeekStartIso, targetWeekStartIso, await dayLength());
 }
 
 export async function clearProjectAssignmentsForWeek(projectId: string, weekId: string) {
@@ -132,7 +71,7 @@ export async function setHoliday(
   weekId = zId.parse(weekId);
   type = zHolidayType.parse(type);
   employeeIds = z.array(zId).parse(employeeIds);
-  return mutations.setHoliday(db, dateIso, weekId, type, employeeIds);
+  return mutations.setHoliday(db, dateIso, weekId, type, employeeIds, await dayLength());
 }
 
 export async function clearHoliday(
@@ -156,7 +95,7 @@ export async function copyDayAssignments(
   targetDateIso = zDateIso.parse(targetDateIso);
   weekId = zId.parse(weekId);
   projectIds = projectIds === undefined ? undefined : z.array(zId).parse(projectIds);
-  return mutations.copyDayAssignments(db, sourceDateIso, targetDateIso, weekId, projectIds);
+  return mutations.copyDayAssignments(db, sourceDateIso, targetDateIso, weekId, await dayLength(), projectIds);
 }
 
 export async function copySiteDayAssignments(
@@ -170,5 +109,5 @@ export async function copySiteDayAssignments(
   sourceDateIso = zDateIso.parse(sourceDateIso);
   targetDateIso = zDateIso.parse(targetDateIso);
   weekId = zId.parse(weekId);
-  return mutations.copySiteDayAssignments(db, projectId, sourceDateIso, targetDateIso, weekId);
+  return mutations.copySiteDayAssignments(db, projectId, sourceDateIso, targetDateIso, weekId, await dayLength());
 }

@@ -2,7 +2,7 @@
 
 ## What This Project Is
 
-Weekly construction staffing board. Employees are dragged onto construction sites (`Project`) across Mon–Fri. Assignments track `date`, `dayPart` (full_day / pre_lunch / after_lunch), `employeeId`, `projectId`, and `weekId`.
+Weekly construction staffing board. Employees are dragged onto construction sites (`Project`) across Mon–Fri. A person's day is up to 4 parts of any length (`DaySegment`: `startMin`–`endMin` in minutes from workday start, a site or an absence); free time is the gaps between them and is never stored.
 
 Beyond the board there is: an admin area (sites, employees, users, company settings, audit log), a statistics page, an hours-worked export, and per-user preferences (theme, accent colours, UI scale, locale).
 
@@ -57,7 +57,8 @@ src/
                              #   Toolbar, AvailablePanel, SitesGrid, PeopleGrid, DayHeader,
                              #   BoardPopover (all click menus + notes), CommandPalette (Ctrl+K),
                              #   PhoneBoard (< 640px layout), parts (avatar, icons)
-    board/hooks/             # useHolidays, useAvailability, useCopy, useBoardState — see below
+    board/hooks/             # usePlan (the Plan state + writeDay), useHolidays, useCopy — see below
+    board/layout/DayEditor.tsx  # the "split / edit day" dialog: timeline with handles, up to 4 parts
     board/modals/            # one component per dialog/confirmation (copy day/week, site-day copy,
                              #   filter, hold/complete/past-week confirmations)
     board/boardModel.ts      # read-only views over the state maps: slots, day stats, undo diffs (pure, tested)
@@ -96,11 +97,11 @@ Domain:
   - `startDate`/`endDate` are display-only and slated for removal (see roadmap).
 - **ProjectStatusTransition**: status changes recorded per `weekStartDate`, so the board can show a site's status as of the displayed week.
 - **Week**: startDate (unique), endDate, isCurrent
-- **Assignment**: unique `[employeeId, date, dayPart]`, plus weekId and optional projectId
-- **Availability**: unique `[employeeId, date]`, status `sick | vacation` — absence removes that day's assignments
-- **EmployeeDayComment**: per employee/date notes with author; `dayPart` null = whole day, `pre_lunch`/`after_lunch` = that half only
+- **DaySegment**: one part of a person's day — employeeId, date, weekId, `startMin`/`endMin` (minutes from workday start, 0 … hoursPerDay×60, 15-minute raster), `kind` (`site | sick | vacation | school`), projectId (sites only). unique `[employeeId, date, startMin]`; the DB itself forbids overlaps (`EXCLUDE … USING gist`, needs `btree_gist`) and checks span/kind. Rules and helpers (normalize, free gaps, max 4 parts *counting gaps*, overwrite, copy merge, formatting) live in [daySegments.ts](src/lib/daySegments.ts) and are shared by client and server.
+- **Assignment** / **Availability**: legacy (half-day model). Migration `20261213120000_day_segments` copied them into DaySegment; nothing reads them any more. Kept one release as a fallback, then drop.
+- **EmployeeDayComment**: per employee/date notes with author; `startMin`/`endMin` null = whole day, otherwise the span the note belongs to
 - **Holiday**: unique date, `public_holiday | company_holiday`
-- **CompanySettings**: singleton row (id `"singleton"`), `hoursPerDay`
+- **CompanySettings**: singleton row (id `"singleton"`), `hoursPerDay` (day length), `workdayStart` (minutes after midnight, default 420 = 07:00; null = the board shows durations instead of clock times)
 - **UserPreference**: accentColor, amColor, pmColor, uiScale, theme, locale
 - **AuditLog**: every domain write (see below)
 
@@ -134,11 +135,11 @@ Guards in [roles.ts](src/server/better-auth/roles.ts): `requireAdminPage()` and 
 
 **Board mutations are optimistic and queued.** `BoardClient` updates local state first, then `enqueue("label", () => serverAction(...))` through [mutationQueue.ts](src/components/board/mutationQueue.ts), which retries with backoff. Do not call board server actions directly from UI handlers. The state-rebuild effect deliberately skips while mutations are in flight (`syncPendingRef`) so optimistic state is not clobbered by stale server props.
 
-**Every board edit goes through `edit()` in BoardClient, and the layout only calls `ops`.** `edit(run)` does three things the hooks alone don't: (1) one past-week confirmation for the whole edit — inside it `batchRef` is set, so the hooks' own `confirmPastEdit` calls pass straight through (a whole-week absence is five `markAvailability` calls but one question); (2) an undo snapshot of `assignmentsState` + `availability` taken before it runs; (3) the toast. Undo restores both maps and sends `restoreEmployeeDay` (server: replace that employee's whole day with the snapshot's rows) for exactly the employee-days `changedEmployeeDays` reports — so it doesn't need an inverse per action type. History is cleared when the week or the server data changes (holiday, copy, status change refresh the props), since snapshots only describe the data they were taken from. A new edit path that bypasses `edit()` won't be undoable and will ask the past-week question once per sub-mutation. Two invariants `placeEntry` keeps: a half placed next to the same person's other half on the same site becomes one full day (`mergeDay`), and a free person is placed from their pool card (`poolFullDayId` / `poolHalfDayId`), not from a site cell.
+**Every board edit goes through `edit()` in BoardClient, and the layout only calls `ops`.** Board state is one map, `Plan` (`"employeeId|day"` → that person's normalized segments, [boardModel.ts](src/components/board/boardModel.ts)). Every op computes the new day with the pure helpers (`overwrite`, `fillGaps`, `presetSpan`) and hands it to `writeDay` ([usePlan.ts](src/components/board/hooks/usePlan.ts)), which normalizes, refuses a day with more than 4 parts or that fails `validateDay` (returns false → "too many parts" toast), updates optimistically and enqueues the single server action `setEmployeeDay` (replace that person's whole day). `edit(run)` adds three things: (1) one past-week confirmation for the whole edit — inside it `batchRef` is set, so nested `confirmPastEdit` calls pass straight through (a whole-week absence is five day writes but one question); (2) an undo snapshot of the Plan; (3) the toast. Undo restores the Plan and sends `setEmployeeDay` with the snapshot's segments for exactly the days `changedDays` reports — so no inverse per action type is needed. History is cleared when the week or the server data changes (holiday, copy, status change refresh the props). A new edit path that bypasses `edit()` won't be undoable and will ask the past-week question once per write. Touching same-content parts merge automatically (`normalizeDay`), so a half moved next to the same site's other half becomes one full day.
 
 **Board layouts.** ≥ 1024px: toolbar · docked Available panel · grid with sticky header row and site column. 640–1023px: the same with Available as a drawer. < 640px: `PhoneBoard`, one fixed layout (day strip, Sites / People / Available tabs, menus as bottom sheets, no drag-and-drop) — `useIsPhone()` switches the whole tree, not CSS. View preferences (density, grouping, fold empty, pinned sites, Sites/People) are per device in localStorage, not per user.
 
-**Board cell ids.** All in [boardIds.ts](src/components/board/boardIds.ts): droppable ids are built by `fullDayDroppableId(projectId, day)` / `preLunchDroppableId` / `afterLunchDroppableId` / `poolFullDayId(day)`, and parsed back with `getProjectIdFromDroppableId` / `getDayPartFromDroppableId`. Never hand-assemble these strings. That module imports by relative path (not the `~/` alias) so the tests can load it under `node --experimental-strip-types`.
+**Board cell ids.** All in [boardIds.ts](src/components/board/boardIds.ts): droppables are one per site and day (`siteDroppableId(projectId, day)`), one per absence row and day (`absenceDroppableId(kind, day)` — the School/Sick/Vacation rows under the sites; dropping there marks that span absent) and one pool per day (`poolDroppableId(day)`); draggables are one per segment or free gap, `getDraggableId(employeeId, day, startMin)`. Parse back with `getProjectIdFromDroppableId` / `getAbsenceFromDroppableId` / `getDayFromDroppableId` / `parseFromDraggableId`. Never hand-assemble these strings. That module imports by relative path (not the `~/` alias) so the tests can load it under `node --experimental-strip-types`.
 
 **Past-week edits** go through `confirmPastEdit(...)`, which asks the user before mutating a week that has already passed.
 

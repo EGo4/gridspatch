@@ -14,14 +14,14 @@ import { useState } from "react";
 import { useTranslations } from "next-intl";
 import { DAYS } from "~/lib/constants";
 import type { BoardWeek, Employee, Project } from "~/types";
-import { afterLunchDroppableId, fullDayDroppableId, preLunchDroppableId } from "../boardIds";
 import { useBoard, type BoardApi } from "./boardApi";
 import { WeekNav } from "./Toolbar";
-import { absentEntries, freeEntries } from "./AvailablePanel";
-import { AvailableIcon, Avatar, MenuIcon, NoteBadge, PeopleIcon, PlusIcon, SearchIcon, SitesIcon } from "./parts";
+import { absentEntries, freeEntries, freeLabel } from "./AvailablePanel";
+import { partsOf } from "./PeopleGrid";
+import { AvailableIcon, Avatar, MenuIcon, NoteBadge, PeopleIcon, PlusIcon, SearchIcon, SitesIcon, siteStyle } from "./parts";
 
 export type PhoneTab = "sites" | "people" | "available";
-const fmt = (n: number) => (Number.isInteger(n) ? String(n) : n.toFixed(1));
+const fmt = (n: number) => (Number.isInteger(n) ? String(n) : String(Math.round(n * 10) / 10));
 
 type PhoneBoardProps = {
   selectedWeek: BoardWeek;
@@ -83,11 +83,7 @@ export function PhoneBoard({ selectedWeek, weeks, tab, setTab, onOpenNav, onOpen
   );
 }
 
-const entriesOf = (b: BoardApi, projectId: string, day: (typeof DAYS)[number]) => [
-  ...(b.state[fullDayDroppableId(projectId, day)] ?? []).map((e) => ({ employee: e.employee, part: "full_day" as const })),
-  ...(b.state[preLunchDroppableId(projectId, day)] ?? []).map((e) => ({ employee: e.employee, part: "pre_lunch" as const })),
-  ...(b.state[afterLunchDroppableId(projectId, day)] ?? []).map((e) => ({ employee: e.employee, part: "after_lunch" as const })),
-];
+const entriesOf = (b: BoardApi, projectId: string, day: (typeof DAYS)[number]) => b.cellPeople(projectId, day);
 
 function PhoneSites() {
   const t = useTranslations("Board");
@@ -120,7 +116,7 @@ function PhoneSiteCard({ site }: { site: Project }) {
   const blocked = readOnly || b.holidayOf(day) === "public_holiday";
   const entries = entriesOf(b, site.id, day);
   return (
-    <div className={`gb-ph-card ${readOnly ? "dim" : ""}`} data-row={site.id}>
+    <div className={`gb-ph-card tinted ${readOnly ? "dim" : ""}`} data-row={site.id} style={siteStyle(site.id)}>
       <div className="gb-ph-card-head">
         <button type="button" className="gb-sname" onClick={(e) => b.openPop({ kind: "site", projectId: site.id }, e.currentTarget)}>
           <span className={`gb-sdot ${status}`} />
@@ -130,19 +126,23 @@ function PhoneSiteCard({ site }: { site: Project }) {
       </div>
       {readOnly && entries.length > 0 && <div className="gb-smeta"><span className="warn">{t("onHoldStillAssigned")}</span></div>}
       <div className="gb-ph-chips">
-        {entries.map((e) => (
-          <button
-            key={`${e.employee.id}-${e.part}`}
-            type="button"
-            className={`gb-chip ${e.part === "pre_lunch" ? "am" : e.part === "after_lunch" ? "pm" : ""}`}
-            onClick={(ev) => b.openPop({ kind: "chip", ref: { employeeId: e.employee.id, day, part: e.part, projectId: site.id }, mode: "move" }, ev.currentTarget)}
-          >
-            <Avatar employee={e.employee} />
-            {e.part !== "full_day" && <span className="pt">{e.part === "pre_lunch" ? t("am") : t("pm")}</span>}
-            <span className="cn">{e.employee.name}</span>
-            <NoteBadge count={b.noteCount(e.employee.id, day, e.part)} />
-          </button>
-        ))}
+        {entries.map((e) => {
+          const seg = e.segment;
+          const whole = seg.startMin === 0 && seg.endMin >= b.dayLen;
+          return (
+            <button
+              key={`${e.employee.id}-${seg.startMin}`}
+              type="button"
+              className={`gb-chip ${whole ? "" : "part"}`}
+              onClick={(ev) => b.openPop({ kind: "chip", ref: { employeeId: e.employee.id, day, startMin: seg.startMin, endMin: seg.endMin, projectId: site.id } }, ev.currentTarget)}
+            >
+              <Avatar employee={e.employee} />
+              {!whole && <span className="pt">{b.spanShort(seg)}</span>}
+              <span className="cn">{e.employee.name}</span>
+              <NoteBadge count={b.noteCount(e.employee.id, day, seg)} />
+            </button>
+          );
+        })}
         {!blocked && (
           <button type="button" className="gb-ph-add" onClick={(ev) => b.openPop({ kind: "addPerson", projectId: site.id, day }, ev.currentTarget)} aria-label={t("addPersonTo", { site: site.name })}>
             <PlusIcon />
@@ -153,17 +153,13 @@ function PhoneSiteCard({ site }: { site: Project }) {
   );
 }
 
-/** What a person does on a day, as one or two short lines. */
+/** What a person does on a day, one short line per part ("07:00–11:00 · Site A"). */
 export function dayLines(b: BoardApi, employee: Employee, day: (typeof DAYS)[number], t: ReturnType<typeof useTranslations>) {
-  const v = b.viewOf(employee.id, day);
-  const label = (x: typeof v.full) =>
-    x === null ? null : x.kind === "site" ? (b.projectById.get(x.projectId)?.name ?? "—") : t(`absence_${x.status}`);
-  if (v.full) return [{ text: label(v.full)!, free: false }];
-  if (!v.am && !v.pm) return [{ text: t("free"), free: true }];
-  return [
-    { text: `${t("am")} · ${label(v.am) ?? t("free")}`, free: !v.am },
-    { text: `${t("pm")} · ${label(v.pm) ?? t("free")}`, free: !v.pm },
-  ];
+  const parts = partsOf(b, employee.id, day);
+  const label = (p: (typeof parts)[number]) =>
+    p.segment === null ? t("free") : p.segment.kind === "site" ? (b.projectById.get(p.segment.projectId)?.name ?? "—") : t(`absence_${p.segment.kind}`);
+  if (parts.length === 1) return [{ text: label(parts[0]!), free: parts[0]!.segment === null }];
+  return parts.map((p) => ({ text: `${b.spanLabel(p.span)} · ${label(p)}`, free: p.segment === null }));
 }
 
 function PhonePeople() {
@@ -177,7 +173,7 @@ function PhonePeople() {
         <button key={e.id} type="button" className="gb-ph-row" data-row={e.id} onClick={(ev) => b.openPop({ kind: "personDay", employeeId: e.id, day }, ev.currentTarget)}>
           <Avatar employee={e} />
           <span className="gb-pn"><b>{e.name}</b></span>
-          <NoteBadge count={b.noteCount(e.id, day, "full_day")} />
+          <NoteBadge count={b.noteCount(e.id, day, null)} />
           <span className="what">
             {dayLines(b, e, day, t).map((l, i) => <span key={i} className={l.free ? "free" : ""}>{l.text}</span>)}
           </span>
@@ -197,24 +193,23 @@ function PhoneAvailable() {
     <>
       <div className="gb-sec"><span>{t("free")}</span><span>{free.length}</span></div>
       {free.map((e) => (
-        <button key={`${e.employee.id}-${e.part}`} type="button" className="gb-ph-row" onClick={(ev) => b.openPop({ kind: "free", employeeId: e.employee.id, day, part: e.part }, ev.currentTarget)}>
+        <button key={`${e.employee.id}-${e.span.startMin}`} type="button" className="gb-ph-row" onClick={(ev) => b.openPop({ kind: "free", ref: { employeeId: e.employee.id, day, ...e.span } }, ev.currentTarget)}>
           <Avatar employee={e.employee} />
           <span className="gb-pn">
             <b>{e.employee.name}</b>
-            {e.part === "pre_lunch" && <small className="am">{t("freeAm")}</small>}
-            {e.part === "after_lunch" && <small className="pm">{t("freePm")}</small>}
+            {!e.whole && <small className="part">{freeLabel(b, e.span, t)}</small>}
           </span>
-          <NoteBadge count={b.noteCount(e.employee.id, day, e.part)} />
+          <NoteBadge count={b.noteCount(e.employee.id, day, e.span)} />
         </button>
       ))}
       {free.length === 0 && <div className="gb-empty">{t("nobodyFree")}</div>}
       {absent.length > 0 && <div className="gb-sec"><span>{t("absent")}</span><span>{absent.length}</span></div>}
       {absent.map((e) => (
-        <button key={`${e.employee.id}-${e.part}`} type="button" className="gb-ph-row" onClick={(ev) => b.openPop({ kind: "absent", employeeId: e.employee.id, day, part: e.part, status: e.status }, ev.currentTarget)}>
+        <button key={`${e.employee.id}-${e.span.startMin}`} type="button" className="gb-ph-row" onClick={(ev) => b.openPop({ kind: "absent", ref: { employeeId: e.employee.id, day, ...e.span }, status: e.status }, ev.currentTarget)}>
           <Avatar employee={e.employee} />
           <span className="gb-pn">
             <b>{e.employee.name}</b>
-            {e.part !== "full_day" && <small className={e.part === "pre_lunch" ? "am" : "pm"}>{e.part === "pre_lunch" ? t("am") : t("pm")}</small>}
+            {!e.whole && <small className="part">{b.spanLabel(e.span)}</small>}
           </span>
           <span className={`gb-absbadge gb-abs-${e.status}`}>{t(`absence_${e.status}`)}</span>
         </button>

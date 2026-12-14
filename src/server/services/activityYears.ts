@@ -1,7 +1,7 @@
 // src/server/services/activityYears.ts
 //
-// "Active in year X" for sites/employees = at least one Assignment dated in
-// that year. Availability (sick/vacation) is deliberately excluded — see
+// "Active in year X" for sites/employees = at least one site segment
+// (DaySegment, kind = site) dated in that year. Absences are deliberately excluded — see
 // FEATURE_ROADMAP.md "Year filters" ("default: assignments only").
 
 export type ActivityYearsDb = {
@@ -48,13 +48,14 @@ export const getActivityYears = async (db: ActivityYearsDb): Promise<ActivityYea
   const [projectRows, employeeRows] = await Promise.all([
     db.$queryRaw<ProjectYearRow[]>`
       SELECT "projectId", EXTRACT(YEAR FROM "date")::int AS year
-      FROM "Assignment"
-      WHERE "projectId" IS NOT NULL
+      FROM "DaySegment"
+      WHERE "kind" = 'site'
       GROUP BY "projectId", year
     `,
     db.$queryRaw<EmployeeYearRow[]>`
       SELECT "employeeId", EXTRACT(YEAR FROM "date")::int AS year
-      FROM "Assignment"
+      FROM "DaySegment"
+      WHERE "kind" = 'site'
       GROUP BY "employeeId", year
     `,
   ]);
